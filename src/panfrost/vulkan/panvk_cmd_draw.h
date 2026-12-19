@@ -27,7 +27,7 @@
 #include "pan_fb.h"
 #include "pan_props.h"
 
-#define MAX_VBS 16
+#define MAX_VBS 32
 
 #if PAN_ARCH < 10
 #define MAX_FRAMEBUFFER_DIMENSION (1 << 14)
