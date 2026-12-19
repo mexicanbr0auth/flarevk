@@ -143,6 +143,19 @@ struct libpan_tess_indirect {
    uint32_t wg_y_off;
    struct libpan_gs_indirect tcs; /* only job_x, job_y and attrib_offset: the tess control grid */
 };
+
+/* Sizes the tess eval (and following geometry) compute jobs of a tessellated
+ * draw from the tessellator's real index count, instead of the worst-case
+ * cap the jobs were recorded with (64x64x6 indices per patch, whatever the
+ * tessellation level): panlib_tess_tes_job rewrites their workgroup counts
+ * once panlib_tess_prefix_sum has written out[]. */
+struct libpan_tess_tes_job {
+   uint64_t out;               /* { total indices, heap offset, total primitives } */
+   uint64_t tes_job;           /* the tess eval COMPUTE job */
+   uint64_t gs_job;            /* the geometry COMPUTE job, or 0 */
+   uint32_t cap;               /* recorded index capacity */
+   uint32_t gs_invocations;    /* geometry invocations per primitive */
+};
 #endif
 
 #if PAN_ARCH == 9

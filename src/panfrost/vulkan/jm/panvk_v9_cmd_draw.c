@@ -1718,10 +1718,11 @@ emu_prepare(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader *shader,
 /* One stage of the tessellation emulation as a COMPUTE job. Each one waits for every job before
  * it: the stages read what the one before wrote, and the tessellation heap is shared by every
  * tessellated draw of the batch. Returns the job index, 0 on failure. */
-static unsigned
-emu_job(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *v, uint32_t wg_x,
-        uint32_t wg_y, bool indirect, uint64_t res_table, uint64_t fau, unsigned dep,
-        struct pan_ptr *out)
+/* Pack an emulation COMPUTE job without chaining it: the tessellation path
+ * patches the tess eval job's grid on the GPU before chaining it. */
+static struct pan_ptr
+emu_job_alloc(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *v,
+              uint32_t wg_x, uint32_t wg_y, bool indirect, uint64_t res_table, uint64_t fau)
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
    const uint32_t wls = batch->tlsinfo.wls.size;
@@ -1738,10 +1739,22 @@ emu_job(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *v, u
 
    struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, COMPUTE_JOB);
    if (!job.gpu)
-      return 0;
+      return job;
    panvk_per_arch(jm_pack_compute_payload)(job.cpu, v, wg_x, wg_y, 1, res_table, fau, tls,
                                            v->fau.total_count);
    util_dynarray_append(&batch->jobs, job.cpu);
+   return job;
+}
+
+static unsigned
+emu_job(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *v, uint32_t wg_x,
+        uint32_t wg_y, bool indirect, uint64_t res_table, uint64_t fau, unsigned dep,
+        struct pan_ptr *out)
+{
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   struct pan_ptr job = emu_job_alloc(cmdbuf, v, wg_x, wg_y, indirect, res_table, fau);
+   if (!job.gpu)
+      return 0;
    if (out)
       *out = job;
    return pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, indirect, dep, 0, &job,
@@ -2211,11 +2224,39 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
    }
 #undef TESS_DEPS
 
-   dep = emu_job(cmdbuf, tes, tes_wg, 1, false, tes_rt, tes_fau, batch->vtc_jc.job_index, NULL);
-   if (dep && gs)
-      dep = emu_job(cmdbuf, gs, gs_wg, 1, false, gs_rt, gs_fau, dep, NULL);
+   /* The tess eval (and geometry) jobs are recorded for the worst-case cap;
+    * patch their grids down to the tessellator's real count before chaining
+    * them, or a level-4 patch runs 384 workgroups of early-outs. */
+   struct pan_ptr tes_job = emu_job_alloc(cmdbuf, tes, tes_wg, 1, false, tes_rt, tes_fau);
+   struct pan_ptr gs_job = {0};
+   if (gs)
+      gs_job = emu_job_alloc(cmdbuf, gs, gs_wg, 1, false, gs_rt, gs_fau);
+   if (!tes_job.gpu || (gs && !gs_job.gpu))
+      return;
+
+   struct pan_ptr patch = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(struct libpan_tess_tes_job), 8);
+   if (!patch.gpu)
+      return;
+   *(struct libpan_tess_tes_job *)patch.cpu = (struct libpan_tess_tes_job){
+      .out = out,
+      .tes_job = tes_job.gpu,
+      .gs_job = gs_job.gpu,
+      .cap = cap,
+      .gs_invocations = gs ? gs->gs.invocations : 0,
+   };
+   const struct panlib_tess_tes_job_args patch_args = {.j = patch.gpu};
+   panlib_tess_tes_job_struct(&precomp_ctx,
+                              panlib_1d_with_jm_deps(1, batch->vtc_jc.job_index, 0),
+                              PANLIB_BARRIER_JM_BARRIER, patch_args);
+   dep = emit_cache_flush_job(cmdbuf, batch->vtc_jc.job_index);
    if (!dep)
       return;
+   dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, true, dep, 0,
+                        &tes_job, false);
+   if (gs)
+      dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, false, dep, 0,
+                           &gs_job, false);
    if (cmdbuf->state.gfx.gs.xfb_counts)
       emit_xfb_jobs(cmdbuf, cap_stage, gs ? gs_idx.gpu : tes_idx.gpu, dep, gs ? 0 : tess_vpp);
 

@@ -191,4 +191,31 @@ panlib_tess_prefix_sum(global struct poly_tess_params *p, uint32_t reset_heap,
    out[2] = total / (p->points_mode ? 1 : p->isolines ? 2 : 3);
 }
 
+
+#if PAN_ARCH == 9
+/* The tess eval job was recorded for the worst-case index cap (a level-64
+ * domain per patch); at a real level of 4 that is 256x the invocations,
+ * each early-outing on the count. Rewrite its (and the following geometry
+ * job's) workgroup count from the tessellator's total, as panlib_v9_gs_job
+ * does for indirect draws. Compute Payload word 2 is workgroup_count_x. */
+KERNEL(1)
+panlib_tess_tes_job(global struct libpan_tess_tes_job *j)
+{
+   global const uint32_t *out = (global const uint32_t *)j->out;
+   uint total = min(out[0], j->cap);
+
+   global uint32_t *tes_payload =
+      (global uint32_t *)((global uint8_t *)j->tes_job +
+                          pan_section_offset(COMPUTE_JOB, PAYLOAD));
+   tes_payload[2] = max(1u, (total + 63) / 64);
+
+   if (j->gs_job) {
+      global uint32_t *gs_payload =
+         (global uint32_t *)((global uint8_t *)j->gs_job +
+                             pan_section_offset(COMPUTE_JOB, PAYLOAD));
+      gs_payload[2] = max(1u, (out[2] * j->gs_invocations + 63) / 64);
+   }
+}
+#endif
+
 #endif
