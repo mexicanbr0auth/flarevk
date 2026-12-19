@@ -406,24 +406,38 @@ prepare_fs_driver_set(struct panvk_cmd_buffer *cmdbuf)
 }
 
 /* The tables are rebuilt only when what they come from changed: a draw that rebuilds them all
- * costs more CPU than the vendor driver spends on it, and the GPU fetches them again too. */
+ * costs more CPU than the vendor driver spends on it, and the GPU fetches them again too.
+ *
+ * A descriptor bind only changes the resource table (which sets the shader
+ * reads) and, when the stage has dynamic buffers, the driver set (their
+ * offsets). It does not change vertex attributes, vertex buffers or varyings,
+ * so it must not rebuild the driver sets: emulators bind a set per draw, and
+ * rebuilding both driver sets (16 attribute descriptors) plus both resource
+ * tables cost ~6 us of CPU per draw on a Mali-G57, vs ~0.7 us for the vendor
+ * driver. Split the two: driver set vs resource table. */
 static bool
-vs_desc_dirty(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
+vs_driver_dirty(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
 {
+   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
+
    return !cmdbuf->state.v9.valid ||
           cmdbuf->state.v9.base_instance != draw->instance.base ||
           dyn_gfx_state_dirty(cmdbuf, VI) ||
           dyn_gfx_state_dirty(cmdbuf, VI_BINDINGS_VALID) ||
           dyn_gfx_state_dirty(cmdbuf, VI_BINDING_STRIDES) ||
           gfx_state_dirty(cmdbuf, VB) || gfx_state_dirty(cmdbuf, VS) ||
-          gfx_state_dirty(cmdbuf, DESC_STATE);
+          (gfx_state_dirty(cmdbuf, DESC_STATE) && vs->desc_info.dyn_bufs.count);
 }
 
 static bool
-fs_desc_dirty(struct panvk_cmd_buffer *cmdbuf)
+fs_driver_dirty(struct panvk_cmd_buffer *cmdbuf)
 {
+   const struct panvk_shader *fs = get_fs(cmdbuf);
+
    return !cmdbuf->state.v9.valid || fs_user_dirty(cmdbuf) ||
-          gfx_state_dirty(cmdbuf, VS) || gfx_state_dirty(cmdbuf, DESC_STATE);
+          gfx_state_dirty(cmdbuf, VS) ||
+          (gfx_state_dirty(cmdbuf, DESC_STATE) && fs &&
+           fs->desc_info.dyn_bufs.count);
 }
 
 static VkResult
@@ -437,26 +451,38 @@ prepare_descs(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *dra
    uint32_t used_set_mask = vs->desc_info.used_set_mask;
    used_set_mask |= fs ? fs->desc_info.used_set_mask : 0;
 
-   const bool vs_dirty = vs_desc_dirty(cmdbuf, draw);
-   const bool fs_dirty = fs_desc_dirty(cmdbuf);
-   if (!vs_dirty && !fs_dirty)
+   const bool desc_dirty = gfx_state_dirty(cmdbuf, DESC_STATE);
+   const bool vs_drv_dirty = vs_driver_dirty(cmdbuf, draw);
+   const bool fs_drv_dirty = fs_driver_dirty(cmdbuf);
+   /* The resource table also embeds the driver set address, so it follows
+    * a driver-set rebuild; otherwise only a bind of a set this stage reads
+    * (or a shader change, via the driver dirty terms) rebuilds it. */
+   const bool vs_res_dirty = vs_drv_dirty ||
+      (desc_dirty && vs->desc_info.used_set_mask);
+   const bool fs_res_dirty = fs_drv_dirty ||
+      (desc_dirty && fs && fs->desc_info.used_set_mask);
+   if (!vs_res_dirty && !fs_res_dirty)
       return VK_SUCCESS;
 
-   result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
-                                                   used_set_mask);
-   if (result != VK_SUCCESS)
-      return result;
-
-   if (vs_dirty) {
-      result = prepare_vs_driver_set(cmdbuf, draw->instance.base);
+   if (used_set_mask) {
+      result = panvk_per_arch(cmd_prepare_push_descs)(cmdbuf, desc_state,
+                                                      used_set_mask);
       if (result != VK_SUCCESS)
          return result;
+   }
+
+   if (vs_res_dirty) {
+      if (vs_drv_dirty) {
+         result = prepare_vs_driver_set(cmdbuf, draw->instance.base);
+         if (result != VK_SUCCESS)
+            return result;
+         cmdbuf->state.v9.base_instance = draw->instance.base;
+      }
 
       result = panvk_per_arch(cmd_prepare_shader_res_table)(
          cmdbuf, desc_state, &vs->desc_info, &cmdbuf->state.gfx.vs.desc, 1);
       if (result != VK_SUCCESS)
          return result;
-      cmdbuf->state.v9.base_instance = draw->instance.base;
    }
 
    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
@@ -464,12 +490,14 @@ prepare_descs(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *dra
       memset(fs_desc_state, 0, sizeof(*fs_desc_state));
       return VK_SUCCESS;
    }
-   if (!fs_dirty)
+   if (!fs_res_dirty)
       return VK_SUCCESS;
 
-   result = prepare_fs_driver_set(cmdbuf);
-   if (result != VK_SUCCESS)
-      return result;
+   if (fs_drv_dirty) {
+      result = prepare_fs_driver_set(cmdbuf);
+      if (result != VK_SUCCESS)
+         return result;
+   }
 
    return panvk_per_arch(cmd_prepare_shader_res_table)(
       cmdbuf, desc_state, &fs->desc_info, fs_desc_state, 1);

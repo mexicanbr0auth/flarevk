@@ -25,32 +25,43 @@
 #include "vk_command_buffer.h"
 #include "vk_command_pool.h"
 
-static void
+/* Returns whether anything actually changed: emulators rebind the same set
+ * (and offsets) before most draws, and dirtying the descriptor state then
+ * rebuilds the shader tables for nothing. */
+static bool
 cmd_desc_state_bind_sets(struct panvk_descriptor_state *desc_state,
                          const VkBindDescriptorSetsInfoKHR *info)
 {
+   bool changed = false;
    unsigned dynoffset_idx = 0;
    for (unsigned i = 0; i < info->descriptorSetCount; ++i) {
       unsigned set_idx = i + info->firstSet;
       VK_FROM_HANDLE(panvk_descriptor_set, set, info->pDescriptorSets[i]);
 
+      if (desc_state->sets[set_idx] != set)
+         changed = true;
+
       /* Invalidate the push set. */
       if (desc_state->sets[set_idx] &&
-          desc_state->sets[set_idx] == desc_state->push_sets[set_idx])
+          desc_state->sets[set_idx] == desc_state->push_sets[set_idx] &&
+          desc_state->sets[set_idx] != set)
          desc_state->push_sets[set_idx]->descs.dev = 0;
 
       desc_state->sets[set_idx] = set;
 
       if (set) {
          for (unsigned b = 0; b < set->layout->dyn_buf_count; b++) {
-            desc_state->dyn_buf_offsets[set_idx][b] =
-               info->pDynamicOffsets[dynoffset_idx++];
+            uint32_t offset = info->pDynamicOffsets[dynoffset_idx++];
+            if (desc_state->dyn_buf_offsets[set_idx][b] != offset)
+               changed = true;
+            desc_state->dyn_buf_offsets[set_idx][b] = offset;
          }
          desc_state->dyn_ssbos[set_idx] = set->layout->dyn_ssbos;
       }
    }
 
    assert(dynoffset_idx == info->dynamicOffsetCount);
+   return changed;
 }
 
 static struct panvk_descriptor_set *
@@ -379,19 +390,16 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
-   /* TODO: Invalidate only if the shader tables are disturbed */
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
-      cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
-                               pBindDescriptorSetsInfo);
-
-      gfx_state_set_dirty(cmdbuf, DESC_STATE);
+      if (cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
+                                   pBindDescriptorSetsInfo))
+         gfx_state_set_dirty(cmdbuf, DESC_STATE);
    }
 
    if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
-      cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
-                               pBindDescriptorSetsInfo);
-
-      compute_state_set_dirty(cmdbuf, DESC_STATE);
+      if (cmd_desc_state_bind_sets(&cmdbuf->state.compute.desc_state,
+                                   pBindDescriptorSetsInfo))
+         compute_state_set_dirty(cmdbuf, DESC_STATE);
    }
 }
 
