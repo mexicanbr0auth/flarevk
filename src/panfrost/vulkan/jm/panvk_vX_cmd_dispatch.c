@@ -115,7 +115,16 @@ panvk_per_arch(jm_pack_compute_payload)(void *job,
       cfg.workgroup_count_z = wg_z;
       cfg.allow_merging_workgroups = cs->info.cs.allow_merging_workgroups;
       cfg.task_increment = 1;
-      cfg.task_axis = MALI_TASK_AXIS_Z;
+      /* Tasks are split along task_axis and distributed across shader
+       * cores. Splitting along Z (the old hardcoded choice) serializes
+       * the usual X-heavy dispatch onto half the GPU: on G57 MC2 an
+       * ILP FMA dispatch ran at 61 GFLOPS in X/Y but 117 GFLOPS in Z.
+       * Split along the largest workgroup dimension instead. Indirect
+       * dispatches pack 1x1x1 here and patch the counts later, so they
+       * default to X. */
+      cfg.task_axis = (wg_z >= wg_x && wg_z >= wg_y) ? MALI_TASK_AXIS_Z
+                      : (wg_y >= wg_x)               ? MALI_TASK_AXIS_Y
+                                                     : MALI_TASK_AXIS_X;
       cfg.compute.resources = res_table;
       cfg.compute.shader = panvk_priv_mem_dev_addr(cs->spd);
       cfg.compute.thread_storage = tsd;

@@ -1502,7 +1502,9 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
       cfg.workgroup_count_z = 1;
       cfg.allow_merging_workgroups = true;
       cfg.task_increment = 1;
-      cfg.task_axis = MALI_TASK_AXIS_Z;
+      /* Split tasks along the larger dimension; Z here would serialize
+       * vertex shading (workgroup_count_z is 1) onto half the GPU. */
+      cfg.task_axis = inst > recs ? MALI_TASK_AXIS_Y : MALI_TASK_AXIS_X;
       cfg.compute.attribute_offset = draw->vertex.base;
       cfg.compute.resources = st.vs_res;
       cfg.compute.shader = panvk_priv_mem_dev_addr(vs->spds.pos_points);
@@ -2119,7 +2121,9 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
       cfg.workgroup_count_z = 1;
       cfg.allow_merging_workgroups = true;
       cfg.task_increment = 1;
-      cfg.task_axis = MALI_TASK_AXIS_Z;
+      /* Split tasks along the larger dimension; Z here would serialize
+       * vertex shading (workgroup_count_z is 1) onto half the GPU. */
+      cfg.task_axis = inst > recs ? MALI_TASK_AXIS_Y : MALI_TASK_AXIS_X;
       cfg.compute.attribute_offset = draw->vertex.base;
       cfg.compute.resources = st.vs_res;
       cfg.compute.shader = panvk_priv_mem_dev_addr(vs->spds.pos_points);
