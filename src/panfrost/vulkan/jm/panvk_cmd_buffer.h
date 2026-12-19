@@ -31,8 +31,19 @@
 
 #include "genxml/gen_macros.h"
 
+/* A query write (availability or timestamp) deferred to a FRAG_ORDERED batch at
+ * batch close, so EndQuery/WriteTimestamp inside a render pass do not split
+ * the batch and drain the pipeline (see jm/panvk_vX_cmd_query.c). */
+struct panvk_pending_query_write {
+   uint64_t addr;
+   uint64_t value;
+   uint64_t report;
+   uint32_t type;
+};
+
 struct panvk_batch {
    struct list_head node;
+   struct util_dynarray query_writes;
    struct util_dynarray jobs;
    struct util_dynarray job_templs;
    struct util_dynarray job_sizes;
@@ -256,6 +267,9 @@ struct panvk_batch *
    panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf);
 
 void panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf);
+
+void panvk_per_arch(cmd_flush_query_writes)(struct panvk_cmd_buffer *cmdbuf,
+                                            struct panvk_batch *batch);
 
 #if PAN_ARCH < 9
 void panvk_per_arch(cmd_flush_pending_tilers)(struct panvk_cmd_buffer *cmdbuf,

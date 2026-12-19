@@ -139,6 +139,17 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
 
    panvk_per_arch(cmd_finish_draw_helper)(cmdbuf, batch);
 
+   if (!batch->fb.desc.gpu && !batch->vtc_jc.first_job &&
+       util_dynarray_num_elements(&batch->query_writes,
+                                 struct panvk_pending_query_write) > 0) {
+      /* Only deferred query writes: no GPU work of its own to order after. */
+      cmdbuf->cur_batch = NULL;
+      panvk_per_arch(cmd_flush_query_writes)(cmdbuf, batch);
+      util_dynarray_fini(&batch->query_writes);
+      vk_free(&cmdbuf->vk.pool->alloc, batch);
+      return;
+   }
+
    if (!batch->fb.desc.gpu && !batch->vtc_jc.first_job) {
       if (util_dynarray_num_elements(&batch->event_ops,
                                      struct panvk_cmd_event_op) == 0) {
@@ -295,6 +306,7 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
    /* Job indices belong to a batch's chain. */
    cmdbuf->state.gfx.xfb.last_job = 0;
 #endif
+   panvk_per_arch(cmd_flush_query_writes)(cmdbuf, batch);
 }
 
 
@@ -437,6 +449,7 @@ panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf)
    cmdbuf->cur_batch->job_templs = UTIL_DYNARRAY_INIT;
    cmdbuf->cur_batch->job_sizes = UTIL_DYNARRAY_INIT;
    cmdbuf->cur_batch->event_ops = UTIL_DYNARRAY_INIT;
+   cmdbuf->cur_batch->query_writes = UTIL_DYNARRAY_INIT;
    if (cmdbuf->pending_frag_wait) {
       cmdbuf->cur_batch->order |= PANVK_BATCH_WAIT_FRAG;
       cmdbuf->pending_frag_wait = false;

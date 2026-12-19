@@ -65,6 +65,76 @@ panvk_emit_write_job(struct panvk_cmd_buffer *cmd, struct panvk_batch *batch,
    batch->nr_write_jobs++;
 }
 
+
+/* Deferred query writes.
+ *
+ * EndQuery and WriteTimestamp used to close the open batch so their
+ * WRITE_VALUE availability/timestamp job ran after the fragment work.
+ * Inside a render pass that split costs a full framebuffer spill
+ * store+load (~110 us at 720p on G57) plus a pipeline drain, per query.
+ * Emulators that bracket every draw with an occlusion query (Switch
+ * titles under Eden/Hokkaido) paid it hundreds of times per frame:
+ * measured 104 us/draw against 4 us/draw on the stock driver.
+ *
+ * Instead, collect the writes on the batch and emit them from
+ * cmd_close_batch in a write-only PANVK_BATCH_FRAG_ORDERED batch, the
+ * same ordering timestamp batches already used: after this batch's
+ * fragment atom, without holding back the next batch's vertex work.
+ * Availability therefore still lands after the count is final, and a
+ * timestamp still reads late, never early.
+ *
+ * The one case that must still split is reusing a slot whose write is
+ * pending in the open batch: BeginQuery's zeroing write sits in the
+ * vertex chain and would run before the fragment accumulation it is
+ * supposed to precede, and a reset/copy must observe the finished
+ * result. Those callers flush by closing the batch first.
+ */
+static void
+panvk_defer_query_write(struct panvk_cmd_buffer *cmd, uint64_t addr,
+                        uint64_t value, uint64_t report,
+                        enum mali_write_value_type type)
+{
+   struct panvk_pending_query_write w = {
+      .addr = addr, .value = value, .report = report, .type = type,
+   };
+   util_dynarray_append(&cmd->cur_batch->query_writes, w);
+}
+
+static bool
+panvk_query_write_pending(struct panvk_cmd_buffer *cmd, uint64_t report)
+{
+   if (!cmd->cur_batch)
+      return false;
+   util_dynarray_foreach (&cmd->cur_batch->query_writes,
+                          struct panvk_pending_query_write, w) {
+      if (w->report == report)
+         return true;
+   }
+   return false;
+}
+
+void
+panvk_per_arch(cmd_flush_query_writes)(struct panvk_cmd_buffer *cmd,
+                                       struct panvk_batch *batch)
+{
+   unsigned count = util_dynarray_num_elements(
+      &batch->query_writes, struct panvk_pending_query_write);
+   if (!count)
+      return;
+
+   assert(!cmd->cur_batch);
+   struct panvk_batch *wb = panvk_per_arch(cmd_open_batch)(cmd);
+   wb->order |= PANVK_BATCH_FRAG_ORDERED;
+   util_dynarray_foreach (&batch->query_writes,
+                          struct panvk_pending_query_write, w) {
+      if (w->type == MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP)
+         wb->needs_permon = true;
+      panvk_emit_write_job(cmd, wb, w->type, w->addr, w->value);
+   }
+   util_dynarray_clear(&batch->query_writes);
+   panvk_per_arch(cmd_close_batch)(cmd);
+}
+
 static struct panvk_batch *
 open_batch(struct panvk_cmd_buffer *cmd, bool *had_batch)
 {
@@ -136,6 +206,14 @@ panvk_per_arch(CmdResetQueryPool)(VkCommandBuffer commandBuffer,
    if (queryCount == 0)
       return;
 
+   for (uint32_t i = 0; i < queryCount; i++) {
+      if (panvk_query_write_pending(
+             cmd, panvk_query_report_dev_addr(pool, firstQuery + i))) {
+         panvk_per_arch(cmd_close_batch)(cmd);
+         break;
+      }
+   }
+
    panvk_emit_clear_queries(cmd, pool, false, firstQuery, queryCount);
 }
 
@@ -147,13 +225,24 @@ panvk_per_arch(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
 
-   /* In a batch of its own, after all the work recorded so far whatever the stage, without
-    * holding back the next batch's geometry on kbase (PANVK_BATCH_FRAG_ORDERED). A start of
-    * pipe stamp can therefore land after the geometry that follows it has started: it reads
-    * late, never early. */
-   bool end_sync = cmd->cur_batch != NULL;
-   if (end_sync)
-      panvk_per_arch(cmd_close_batch)(cmd);
+   /* Deferred to a FRAG_ORDERED batch at close (see above): after all the work
+    * recorded so far whatever the stage, without splitting the open batch or
+    * holding back the next batch's geometry on kbase. A start of pipe stamp
+    * can therefore land after the geometry that follows it has started: it
+    * reads late, never early. */
+   if (cmd->cur_batch) {
+      uint64_t report = panvk_query_report_dev_addr(pool, query);
+      if (panvk_query_write_pending(cmd, report))
+         panvk_per_arch(cmd_close_batch)(cmd);
+      else {
+         panvk_defer_query_write(cmd, report, 0, report,
+                                 MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP);
+         panvk_defer_query_write(cmd, panvk_query_available_dev_addr(pool, query),
+                                 1, report, MALI_WRITE_VALUE_TYPE_IMMEDIATE_32);
+         return;
+      }
+   }
+   bool end_sync = false;
 
    bool had_batch;
    struct panvk_batch *batch = open_batch(cmd, &had_batch);
@@ -198,6 +287,9 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
 
    assert(index == 0);
 
+   if (panvk_query_write_pending(cmd, panvk_query_report_dev_addr(pool, query)))
+      panvk_per_arch(cmd_close_batch)(cmd);
+
    bool had_batch;
    struct panvk_batch *batch = open_batch(cmd, &had_batch);
    uint64_t report_addr = panvk_query_report_dev_addr(pool, query);
@@ -241,9 +333,14 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    const bool xfb = pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT;
    assert(xfb || index == 0);
 
-   bool end_sync = cmd->cur_batch != NULL;
+   /* Occlusion/pipeline-statistics availability is deferred to batch close
+    * instead of splitting the batch (see panvk_defer_query_write). The
+    * stats report writes below are CPU-known constants, so they can ride
+    * the open batch's vertex chain; only availability must wait for the
+    * fragment atom. XFB keeps the old synchronizing path. */
+   const bool defer = !xfb && cmd->cur_batch != NULL;
+   bool end_sync = cmd->cur_batch != NULL && !defer;
 
-   /* Close to ensure we are sync and flush caches */
    if (end_sync)
       panvk_per_arch(cmd_close_batch)(cmd);
 
@@ -290,8 +387,14 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
    }
 
    uint64_t available_addr = panvk_query_available_dev_addr(pool, query);
-   panvk_emit_write_job(cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_32,
-                        available_addr, 1);
+   if (defer) {
+      panvk_defer_query_write(cmd, available_addr, 1,
+                              panvk_query_report_dev_addr(pool, query),
+                              MALI_WRITE_VALUE_TYPE_IMMEDIATE_32);
+   } else {
+      panvk_emit_write_job(cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_32,
+                           available_addr, 1);
+   }
 
    close_batch(cmd, had_batch);
 }
@@ -334,9 +437,16 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(panvk_buffer, dst_buffer, dstBuffer);
 
-   /* XXX: Do we really need that barrier when EndQuery already handle it? */
-   if ((flags & VK_QUERY_RESULT_WAIT_BIT) && cmd->cur_batch != NULL) {
-      close_batch(cmd, true);
+   /* The copy must observe finished results: flush deferred availability
+    * (and, with WAIT, the fragment work itself) by closing the batch.
+    * This used to call the no-op close_batch() helper by mistake. */
+   if (cmd->cur_batch != NULL) {
+      bool pending = flags & VK_QUERY_RESULT_WAIT_BIT;
+      for (uint32_t i = 0; !pending && i < queryCount; i++)
+         pending = panvk_query_write_pending(
+            cmd, panvk_query_report_dev_addr(pool, firstQuery + i));
+      if (pending)
+         panvk_per_arch(cmd_close_batch)(cmd);
    }
 
    uint64_t dst_addr = panvk_buffer_gpu_ptr(dst_buffer, dstOffset);
