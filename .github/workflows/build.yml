@@ -1,0 +1,78 @@
+name: Build FlareVK (Android)
+
+on:
+  push:
+    branches: [g57-rendering-fixes, main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies (LLVM 21, as tested upstream)
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install -y --no-install-recommends \
+            llvm-21-dev libclang-21-dev libclc-21-dev libllvmspirvlib-21-dev clang-21 \
+            ninja-build glslang-tools pkg-config python3-pip unzip
+          pip install --break-system-packages meson mako packaging pyyaml
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Android NDK r29
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/android-ndk-r29
+          key: android-ndk-r29-linux
+
+      - name: Download Android NDK r29
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -sL -o /tmp/ndk.zip \
+            https://dl.google.com/android/repository/android-ndk-r29-linux.zip
+          unzip -q /tmp/ndk.zip -d "$HOME"
+          rm /tmp/ndk.zip
+
+      - name: Build driver package
+        run: ./build.sh "$HOME/android-ndk-r29"
+
+      - name: Show package
+        run: |
+          ls -lh dist/
+          sha256sum dist/*.zip build-android/libvulkan_panfrost.so
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flarevk-android-${{ github.sha }}
+          path: |
+            dist/*.zip
+            build-android/libvulkan_panfrost.so
+          if-no-files-found: error
+
+      - name: Publish rolling prerelease (public download link)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view latest-ci >/dev/null 2>&1; then
+            gh release create latest-ci --prerelease \
+              --title "FlareVK CI build" \
+              --notes "Rolling CI build from ${{ github.ref_name }}. Updated on every push."
+          fi
+          gh release upload latest-ci dist/*.zip --clobber
+          gh release edit latest-ci \
+            --notes "Rolling CI build from ${{ github.ref_name }} @ ${{ github.sha }}. Android ARM64, API 31+, NDK r29."
