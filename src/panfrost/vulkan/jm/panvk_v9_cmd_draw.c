@@ -1409,16 +1409,16 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
    if (!out_verts || !out_indices)
       return;
 
-   struct pan_ptr in_pos = panvk_cmd_alloc_dev_mem(cmdbuf, desc, recs * inst * 16, 64);
+   struct pan_ptr in_pos = panvk_cmd_alloc_dev_mem(cmdbuf, varying, recs * inst * 16, 64);
    struct pan_ptr in_gen =
-      vs->gs.rec_stride ? panvk_cmd_alloc_dev_mem(cmdbuf, desc, recs * inst * vs->gs.rec_stride, 64)
+      vs->gs.rec_stride ? panvk_cmd_alloc_dev_mem(cmdbuf, varying, recs * inst * vs->gs.rec_stride, 64)
                         : (struct pan_ptr){0};
-   struct pan_ptr out_pos = panvk_cmd_alloc_dev_mem(cmdbuf, desc, out_verts * 16, 64);
+   struct pan_ptr out_pos = panvk_cmd_alloc_dev_mem(cmdbuf, varying, out_verts * 16, 64);
    struct pan_ptr out_gen =
       out_rec->gs.rec_stride
-         ? panvk_cmd_alloc_dev_mem(cmdbuf, desc, out_verts * out_rec->gs.rec_stride, 64)
+         ? panvk_cmd_alloc_dev_mem(cmdbuf, varying, out_verts * out_rec->gs.rec_stride, 64)
          : (struct pan_ptr){0};
-   struct pan_ptr out_idx = panvk_cmd_alloc_dev_mem(cmdbuf, desc, out_indices * 4, 4);
+   struct pan_ptr out_idx = panvk_cmd_alloc_dev_mem(cmdbuf, varying, out_indices * 4, 4);
    struct pan_ptr setup =
       indirect ? panvk_cmd_alloc_dev_mem(cmdbuf, desc, sizeof(struct libpan_gs_indirect), 64)
                : (struct pan_ptr){0};
@@ -1436,12 +1436,12 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
    if (cmdbuf->state.gfx.xfb.active && gs->gs.xfb_dwords) {
       const unsigned nstreams = MAX2(util_last_bit(gs->gs.stream_mask), 1);
       struct pan_ptr counts =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, nstreams * invocations * 4, 4);
+         panvk_cmd_alloc_dev_mem(cmdbuf, varying, nstreams * invocations * 4, 4);
       struct pan_ptr staging = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, nstreams * out_verts * gs->gs.xfb_dwords * 4, 4);
+         cmdbuf, varying, nstreams * out_verts * gs->gs.xfb_dwords * 4, 4);
       struct pan_ptr stream_index =
          nstreams > 1
-            ? panvk_cmd_alloc_dev_mem(cmdbuf, desc, (nstreams - 1) * out_indices * 4, 4)
+            ? panvk_cmd_alloc_dev_mem(cmdbuf, varying, (nstreams - 1) * out_indices * 4, 4)
             : (struct pan_ptr){0};
       if (!counts.gpu || !staging.gpu || (nstreams > 1 && !stream_index.gpu))
          return;
@@ -1854,21 +1854,21 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
    size = params_off + sizeof(struct poly_tess_params);
 
    struct pan_ptr blob = panvk_cmd_alloc_dev_mem(cmdbuf, desc, size, 64);
-   struct pan_ptr in_pos = panvk_cmd_alloc_dev_mem(cmdbuf, desc, recs * inst * 16, 64);
+   struct pan_ptr in_pos = panvk_cmd_alloc_dev_mem(cmdbuf, varying, recs * inst * 16, 64);
    struct pan_ptr in_gen =
-      vs->gs.rec_stride ? panvk_cmd_alloc_dev_mem(cmdbuf, desc, recs * inst * vs->gs.rec_stride, 64)
+      vs->gs.rec_stride ? panvk_cmd_alloc_dev_mem(cmdbuf, varying, recs * inst * vs->gs.rec_stride, 64)
                         : (struct pan_ptr){0};
-   struct pan_ptr tes_pos = panvk_cmd_alloc_dev_mem(cmdbuf, desc, cap * 16, 64);
+   struct pan_ptr tes_pos = panvk_cmd_alloc_dev_mem(cmdbuf, varying, cap * 16, 64);
    struct pan_ptr tes_gen =
-      tes->gs.rec_stride ? panvk_cmd_alloc_dev_mem(cmdbuf, desc, cap * tes->gs.rec_stride, 64)
+      tes->gs.rec_stride ? panvk_cmd_alloc_dev_mem(cmdbuf, varying, cap * tes->gs.rec_stride, 64)
                          : (struct pan_ptr){0};
-   struct pan_ptr tes_idx = panvk_cmd_alloc_dev_mem(cmdbuf, desc, cap * 4, 4);
+   struct pan_ptr tes_idx = panvk_cmd_alloc_dev_mem(cmdbuf, varying, cap * 4, 4);
    struct pan_ptr gs_pos = {0}, gs_gen = {0}, gs_idx = {0};
    if (gs) {
-      gs_pos = panvk_cmd_alloc_dev_mem(cmdbuf, desc, out_verts * 16, 64);
+      gs_pos = panvk_cmd_alloc_dev_mem(cmdbuf, varying, out_verts * 16, 64);
       if (gs->gs.rec_stride)
-         gs_gen = panvk_cmd_alloc_dev_mem(cmdbuf, desc, out_verts * gs->gs.rec_stride, 64);
-      gs_idx = panvk_cmd_alloc_dev_mem(cmdbuf, desc, out_indices * 4, 4);
+         gs_gen = panvk_cmd_alloc_dev_mem(cmdbuf, varying, out_verts * gs->gs.rec_stride, 64);
+      gs_idx = panvk_cmd_alloc_dev_mem(cmdbuf, varying, out_indices * 4, 4);
       if (!gs_pos.gpu || !gs_idx.gpu || (gs->gs.rec_stride && !gs_gen.gpu))
          return;
    }
@@ -1899,12 +1899,12 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
    if (cmdbuf->state.gfx.xfb.active && cap_stage->gs.xfb_dwords) {
       const unsigned nstreams = gs ? MAX2(util_last_bit(gs->gs.stream_mask), 1) : 1;
       struct pan_ptr counts =
-         panvk_cmd_alloc_dev_mem(cmdbuf, desc, nstreams * cap_invocations * 4, 4);
+         panvk_cmd_alloc_dev_mem(cmdbuf, varying, nstreams * cap_invocations * 4, 4);
       struct pan_ptr staging = panvk_cmd_alloc_dev_mem(
-         cmdbuf, desc, nstreams * out_verts * cap_stage->gs.xfb_dwords * 4, 4);
+         cmdbuf, varying, nstreams * out_verts * cap_stage->gs.xfb_dwords * 4, 4);
       struct pan_ptr stream_index =
          nstreams > 1
-            ? panvk_cmd_alloc_dev_mem(cmdbuf, desc, (nstreams - 1) * out_indices * 4, 4)
+            ? panvk_cmd_alloc_dev_mem(cmdbuf, varying, (nstreams - 1) * out_indices * 4, 4)
             : (struct pan_ptr){0};
       if (!counts.gpu || !staging.gpu || (nstreams > 1 && !stream_index.gpu))
          return;
