@@ -153,8 +153,10 @@ struct libpan_tess_tes_job {
    uint64_t out;               /* { total indices, heap offset, total primitives } */
    uint64_t tes_job;           /* the tess eval COMPUTE job */
    uint64_t gs_job;            /* the geometry COMPUTE job, or 0 */
+   uint64_t rast_job;          /* the MALLOC_VERTEX job, or 0 (geometry after tess) */
    uint32_t cap;               /* recorded index capacity */
    uint32_t gs_invocations;    /* geometry invocations per primitive */
+   uint32_t vpp;               /* vertices per primitive of the raster draw */
 };
 #endif
 

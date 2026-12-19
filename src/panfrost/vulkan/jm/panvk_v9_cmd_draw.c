@@ -2226,39 +2226,16 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
 
    /* The tess eval (and geometry) jobs are recorded for the worst-case cap;
     * patch their grids down to the tessellator's real count before chaining
-    * them, or a level-4 patch runs 384 workgroups of early-outs. */
+    * them, or a level-4 patch runs 384 workgroups of early-outs. The raster
+    * draw's index count is the cap too, so patch it as well (single tiler
+    * context and no geometry shader after tess: with one, the output count
+    * is only known to the geometry pass). */
    struct pan_ptr tes_job = emu_job_alloc(cmdbuf, tes, tes_wg, 1, false, tes_rt, tes_fau);
    struct pan_ptr gs_job = {0};
    if (gs)
       gs_job = emu_job_alloc(cmdbuf, gs, gs_wg, 1, false, gs_rt, gs_fau);
    if (!tes_job.gpu || (gs && !gs_job.gpu))
       return;
-
-   struct pan_ptr patch = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, sizeof(struct libpan_tess_tes_job), 8);
-   if (!patch.gpu)
-      return;
-   *(struct libpan_tess_tes_job *)patch.cpu = (struct libpan_tess_tes_job){
-      .out = out,
-      .tes_job = tes_job.gpu,
-      .gs_job = gs_job.gpu,
-      .cap = cap,
-      .gs_invocations = gs ? gs->gs.invocations : 0,
-   };
-   const struct panlib_tess_tes_job_args patch_args = {.j = patch.gpu};
-   panlib_tess_tes_job_struct(&precomp_ctx,
-                              panlib_1d_with_jm_deps(1, batch->vtc_jc.job_index, 0),
-                              PANLIB_BARRIER_JM_BARRIER, patch_args);
-   dep = emit_cache_flush_job(cmdbuf, batch->vtc_jc.job_index);
-   if (!dep)
-      return;
-   dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, true, dep, 0,
-                        &tes_job, false);
-   if (gs)
-      dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, false, dep, 0,
-                           &gs_job, false);
-   if (cmdbuf->state.gfx.gs.xfb_counts)
-      emit_xfb_jobs(cmdbuf, cap_stage, gs ? gs_idx.gpu : tes_idx.gpu, dep, gs ? 0 : tess_vpp);
 
    /* The rasterization pass. The tess eval shader leaves one vertex per tessellator index in
     * index order, and the identity index buffer it writes draws the tessellator's own
@@ -2276,14 +2253,48 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
     * or 0) within the 8 layers a context covers (panvk_jm_fill_tiler_ctxs). A draw per
     * layer drew layers 0-7 several times over. */
    const uint32_t ctx_count = panvk_jm_tiler_ctx_count(cmdbuf->state.gfx.render.layer_count);
+   /* ctx_count is layer_count / 8 and layers cap at 2048. */
+   struct pan_ptr rast_jobs[256];
+   if (ctx_count > ARRAY_SIZE(rast_jobs))
+      return;
    for (uint32_t i = 0; i < ctx_count; i++) {
       const uint32_t layer = i * PANVK_JM_LAYERS_PER_TILER_CTX;
-      struct pan_ptr job;
-      if (emit_draw_job(cmdbuf, &rast_draw, &st, layer, &job) != VK_SUCCESS)
+      if (emit_draw_job(cmdbuf, &rast_draw, &st, layer, &rast_jobs[i]) != VK_SUCCESS)
          return;
-      pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, true, false, dep, 0, &job,
-                     false);
    }
+   const bool patch_rast = !gs && ctx_count == 1;
+
+   struct pan_ptr patch = panvk_cmd_alloc_dev_mem(
+      cmdbuf, desc, sizeof(struct libpan_tess_tes_job), 8);
+   if (!patch.gpu)
+      return;
+   *(struct libpan_tess_tes_job *)patch.cpu = (struct libpan_tess_tes_job){
+      .out = out,
+      .tes_job = tes_job.gpu,
+      .gs_job = gs_job.gpu,
+      .rast_job = patch_rast ? rast_jobs[0].gpu : 0,
+      .cap = cap,
+      .gs_invocations = gs ? gs->gs.invocations : 0,
+      .vpp = tess_vpp,
+   };
+   const struct panlib_tess_tes_job_args patch_args = {.j = patch.gpu};
+   panlib_tess_tes_job_struct(&precomp_ctx,
+                              panlib_1d_with_jm_deps(1, batch->vtc_jc.job_index, 0),
+                              PANLIB_BARRIER_JM_BARRIER, patch_args);
+   dep = emit_cache_flush_job(cmdbuf, batch->vtc_jc.job_index);
+   if (!dep)
+      return;
+   dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, true, dep, 0,
+                        &tes_job, false);
+   if (gs)
+      dep = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, true, false, dep, 0,
+                           &gs_job, false);
+   if (cmdbuf->state.gfx.gs.xfb_counts)
+      emit_xfb_jobs(cmdbuf, cap_stage, gs ? gs_idx.gpu : tes_idx.gpu, dep, gs ? 0 : tess_vpp);
+
+   for (uint32_t i = 0; i < ctx_count; i++)
+      pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, true, patch_rast, dep, 0,
+                     &rast_jobs[i], false);
 
    cmdbuf->state.v9.valid = false;
    clear_dirty_after_draw(cmdbuf);

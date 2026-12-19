@@ -209,6 +209,29 @@ panlib_tess_tes_job(global struct libpan_tess_tes_job *j)
                           pan_section_offset(COMPUTE_JOB, PAYLOAD));
    tes_payload[2] = max(1u, (total + 63) / 64);
 
+   if (j->rast_job) {
+      /* The raster draw was recorded with the cap as its index count: the
+       * tiler would bin tens of thousands of degenerate vertices per patch. */
+      global uint8_t *job = (global uint8_t *)j->rast_job;
+      uint count = total - total % j->vpp;
+      if (!count) {
+         struct mali_job_header_packed hdr;
+         pan_pack(&hdr, JOB_HEADER, cfg) {
+            cfg.type = MALI_JOB_TYPE_NULL;
+         }
+         pan_merge((global struct mali_job_header_packed *)job, &hdr, JOB_HEADER);
+      } else {
+         global struct mali_primitive_packed *prim =
+            (global struct mali_primitive_packed *)(job +
+               pan_section_offset(MALLOC_VERTEX_JOB, PRIMITIVE));
+         pan_unpack(prim, PRIMITIVE, p);
+         pan_pack(prim, PRIMITIVE, cfg) {
+            memcpy(&cfg, &p, sizeof(cfg));
+            cfg.index_count = count;
+         }
+      }
+   }
+
    if (j->gs_job) {
       global uint32_t *gs_payload =
          (global uint32_t *)((global uint8_t *)j->gs_job +
