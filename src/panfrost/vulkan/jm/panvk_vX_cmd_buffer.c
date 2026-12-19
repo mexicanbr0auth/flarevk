@@ -581,6 +581,36 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
     * FIXME: We can probably do better with a CacheFlush job that has the
     * barrier flag set to true.
     */
+   /* A framebuffer-space barrier inside a render pass (by-region, attachment
+    * stages/accesses only, no layout transitions) is already kept by the
+    * batch itself: draws tile and shade in order within the one fragment
+    * job. Closing the batch for it spilled the whole framebuffer to memory
+    * and loaded it back per barrier (~110 us at 720p on a Mali-G57, and
+    * emulators emit these between draws). Elide it. */
+   if ((pDependencyInfo->dependencyFlags &
+        VK_DEPENDENCY_BY_REGION_BIT) &&
+       !pDependencyInfo->bufferMemoryBarrierCount &&
+       !pDependencyInfo->imageMemoryBarrierCount && cmdbuf->cur_batch &&
+       cmdbuf->cur_batch->fb.desc.gpu) {
+      const VkPipelineStageFlags2 frag_stages = PANVK_FRAG_ONLY_STAGES;
+      const VkAccessFlags2 attach_access =
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+      bool elide = pDependencyInfo->memoryBarrierCount > 0;
+      for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++) {
+         const VkMemoryBarrier2 *b = &pDependencyInfo->pMemoryBarriers[i];
+         if ((b->srcStageMask & ~frag_stages) ||
+             (b->dstStageMask & ~frag_stages) ||
+             (b->srcAccessMask & ~attach_access) ||
+             (b->dstAccessMask & ~attach_access))
+            elide = false;
+      }
+      if (elide)
+         return;
+   }
+
    VkPipelineStageFlags2 dst = 0;
    for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++)
       dst |= pDependencyInfo->pMemoryBarriers[i].dstStageMask;
