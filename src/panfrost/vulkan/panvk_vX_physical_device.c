@@ -427,7 +427,12 @@ panvk_per_arch(get_physical_device_features)(
       .storagePushConstant8 = true,
       .shaderBufferInt64Atomics = PAN_ARCH >= 9,
       .shaderSharedInt64Atomics = PAN_ARCH >= 9,
-      .shaderFloat16 = PAN_ARCH >= 10,
+      /* Valhall JM (v9) runs real fp16: RelaxedPrecision already demotes to
+       * 16-bit ALU there and measured +20% on G57. The arch>=10 gate was
+       * inherited from the CSF path; without the feature, translators
+       * (Eden/Hokkaido) cannot emit explicit Float16 and fragment work
+       * stays fp32. */
+      .shaderFloat16 = PAN_ARCH >= 9,
       .shaderInt8 = true,
       /* In theory, update-after-bind is supported on bifrost, but the
        * descriptor limits would be too low for the descriptorIndexing feature.

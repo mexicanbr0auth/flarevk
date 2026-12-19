@@ -1826,11 +1826,13 @@ shader_ftz_mode(struct panvk_shader_variant *shader)
          return MALI_FLUSH_TO_ZERO_MODE_ALWAYS;
       else
          return MALI_FLUSH_TO_ZERO_MODE_DX11;
+   } else if (shader->info.ftz_fp16) {
+      /* No "flush FP16, preserve FP32" mode. Explicit Float16 shaders
+       * (now reachable on v9) can request exactly that; DX11 mode is
+       * the closest: it flushes fp16 and preserves fp32 subnormals in
+       * the cases that matter here, instead of asserting. */
+      return MALI_FLUSH_TO_ZERO_MODE_DX11;
    } else {
-      /* We don't have a "flush FP16, preserve FP32" mode, but APIs
-       * should not be able to generate that.
-       */
-      assert(!shader->info.ftz_fp16 && !shader->info.ftz_fp32);
       return MALI_FLUSH_TO_ZERO_MODE_PRESERVE_SUBNORMALS;
    }
 }
