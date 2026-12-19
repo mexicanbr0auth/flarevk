@@ -557,7 +557,7 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
    panvk_priv_mem_write(queue->syncobjs,
                         subqueue * sizeof(struct panvk_cs_sync64),
                         struct panvk_cs_sync64, syncobj) {
-      syncobj->seqno = 1;
+      *syncobj = (struct panvk_cs_sync64){.seqno = 1};
    }
 
    if (subqueue != PANVK_SUBQUEUE_COMPUTE) {
@@ -668,6 +668,10 @@ init_queue(struct panvk_gpu_queue *queue)
    if (!panvk_priv_mem_check_alloc(queue->syncobjs))
       return panvk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                           "Failed to allocate subqueue sync objects");
+
+   /* The sync pool hands back memory it had before: a stale error word made finish_cs report
+    * a CS fault and lose the queue (mali-panvk PR 24, Mali-G615). */
+   memset(panvk_priv_mem_host_addr(queue->syncobjs), 0, alloc_info.size);
 
    result = init_render_desc_ringbuf(queue);
    if (result != VK_SUCCESS)
@@ -1662,12 +1666,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       uint32_t handles[vk_submit->signal_count];
       for (uint32_t i = 0; i < vk_submit->signal_count; i++)
          handles[i] = vk_sync_as_drm_syncobj(vk_submit->signals[i].sync)->syncobj;
+      /* The sync file is made only if one is exported (ks_lazy_fence). */
       pan_kmod_kbase_sync_attach_csf(handles, vk_submit->signal_count, queue->kbase_group, seq);
-      const int fd = pan_kmod_kbase_csf_fence_fd(queue->kbase_group, seq);
-      if (fd >= 0) {
-         pan_kmod_kbase_sync_attach_fd(handles, vk_submit->signal_count, fd);
-         close(fd);
-      }
    }
 
    if (PANVK_DEBUG(SYNC) || PANVK_DEBUG(TRACE)) {

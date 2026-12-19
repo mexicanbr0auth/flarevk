@@ -24,14 +24,16 @@
  *  BC1-BC3 in hardware (Mali-G52, MediaTek G76): BC4-BC7 only
  *    BC4_UNORM -> BC3 (the BC4 block is BC3's alpha half; the view swizzles R <- A)
  *    BC5_UNORM -> EAC_R11G11 (re-encoded per channel)
- *    BC7       -> BC3 (decoded and re-encoded, lossy)
  *
  *  no BC decoder at all (Exynos 9820's Mali-G76): every BC format
  *    BC1, BC2, BC3 -> ASTC 4x4 (repacked: BC1 exact to 2 LSB, BC2/BC3 alpha refit to 4 levels)
- *    BC7           -> ASTC 4x4 (decoded and re-encoded, lossy)
  *    BC4_UNORM     -> EAC_R11, BC5_UNORM -> EAC_R11G11
  *
- *  both: BC4/BC5_SNORM -> R8/R8G8_SNORM, BC6H -> R16G16B16A16_SFLOAT (decoded, exact)
+ *  both: BC4/BC5_SNORM -> R8/R8G8_SNORM, BC6H -> R16G16B16A16_SFLOAT, BC7 -> R8G8B8A8 (decoded,
+ *  exact). BC7 does not fit a block format the hardware has: on the blocks of a game, 56% of the
+ *  texels came out within 3/255 through ASTC 4x4, and 78% with every single-partition block
+ *  searched (probe/mali/bc7x.c). PANVK_BC7_COMPACT=1 brings the block carrier back (ASTC 4x4, or
+ *  BC3 where it is native) for a quarter of the memory.
  */
 
 struct panvk_device;
@@ -52,6 +54,7 @@ enum panvk_bc_emu_variant {
    PANVK_BC_EMU_F16,
    PANVK_BC_EMU_ASTC,  /* BC1/BC2/BC3/BC7 -> ASTC 4x4 */
    PANVK_BC_EMU_EAC_R, /* BC4 -> EAC_R11 */
+   PANVK_BC_EMU_UNORM8, /* BC7 -> RGBA8 */
    PANVK_BC_EMU_VARIANT_COUNT,
 };
 

@@ -319,6 +319,27 @@ bi_make_affinity(uint64_t clobber, unsigned count, bool split_file)
    return ~clobbered;
 }
 
+/* The next live node at or after i, or n. Only a few of the (often thousands of) nodes are live
+ * at any instruction, so the interference scans skip dead nodes eight at a time. */
+static inline unsigned
+bi_next_live(const uint8_t *live, unsigned i, unsigned n)
+{
+   while (i < n) {
+      if ((i & 7) == 0 && i + 8 <= n) {
+         uint64_t word;
+         memcpy(&word, live + i, sizeof(word));
+         if (!word) {
+            i += 8;
+            continue;
+         }
+      }
+      if (live[i])
+         return i;
+      ++i;
+   }
+   return n;
+}
+
 static void
 bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
                      uint64_t preload_live, unsigned node_count, bool is_blend,
@@ -348,7 +369,8 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
 
          l->affinity[node] &= affinity;
 
-         for (unsigned i = 0; i < node_count; ++i) {
+         for (unsigned i = bi_next_live(live, 0, node_count); i < node_count;
+              i = bi_next_live(live, i + 1, node_count)) {
             uint8_t r = live[i];
 
             /* Nodes only interfere if they occupy
@@ -410,10 +432,9 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
             BITFIELD64_MASK(16) |
             BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_BLEND_LINK, arch));
 
-         for (unsigned i = 0; i < node_count; ++i) {
-            if (live[i])
-               l->affinity[i] &= ~clobber;
-         }
+         for (unsigned i = bi_next_live(live, 0, node_count); i < node_count;
+              i = bi_next_live(live, i + 1, node_count))
+            l->affinity[i] &= ~clobber;
       }
 
       /* Update live_in */
@@ -791,7 +812,11 @@ bi_spill_register(bi_context *ctx, bi_index index, uint32_t offset,
    assert(index.value < ctx->ssa_alloc);
    unsigned channels = ctx->reg_alignment[index.value] / 4;
    assert(channels > 0);
-   unsigned alignment = (ctx->arch >= 9) ? ctx->reg_alignment[index.value] : 4;
+   /* Bifrost needs natural alignment too: a 64/128-bit LOAD.tl/STORE.tl at an
+    * offset that is only 4-byte aligned reads or writes the wrong words (a
+    * spilled vec2 address in a tess control shader came back as another lane's).
+    */
+   unsigned alignment = ctx->reg_alignment[index.value];
 
    /* first figure out the alignment we will need, based on the
     * maximum count we see
@@ -938,6 +963,14 @@ static bool bi_is_tied(const bi_instr *I);
  * definition and no modifiers are taken, each into one collect. Operands with
  * fixed registers (blend, coverage, tied staging) keep their moves.
  *
+ * Collects that build a BLEND colour are not coalesced. LCRA pins every such
+ * vector to the same registers (blend_src0_c0..c3) and does not check pinned
+ * nodes against each other. With coalescing, a value shared by two render
+ * targets kept the first vector live into the second one's collect, which was
+ * then lowered to sequential moves inside r0-r3 that overwrote their own
+ * sources (r0=r1, r1=r2, r2=r3, r3=r0): every shader writing the same value to
+ * several render targets stored the wrong components.
+ *
  * A coalesced vector is live from its first component's definition, which can
  * cost a thread or force spilling: bi_register_allocate then starts over from a
  * snapshot without coalescing.
@@ -949,9 +982,17 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
    BITSET_WORD *skip = BITSET_CALLOC(first_reg);
    BITSET_WORD *feeds_fixed = BITSET_CALLOC(first_reg);
    bi_index *rename = calloc(first_reg, sizeof(*rename));
+   BITSET_WORD *pinned = BITSET_CALLOC(first_reg);
    bool any = false;
 
    bi_foreach_instr_global(ctx, I) {
+      if (I->op == BI_OPCODE_BLEND) {
+         if (bi_is_ssa(I->src[0]) && I->src[0].value < first_reg)
+            BITSET_SET(pinned, I->src[0].value);
+         if (bi_is_ssa(I->src[4]) && I->src[4].value < first_reg)
+            BITSET_SET(pinned, I->src[4].value);
+      }
+
       const bool fixed = I->op == BI_OPCODE_BLEND || I->op == BI_OPCODE_ATEST ||
                          I->op == BI_OPCODE_ZS_EMIT || I->op == BI_OPCODE_PHI ||
                          I->op == BI_OPCODE_SPLIT_I32 ||
@@ -990,7 +1031,8 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
    bi_foreach_instr_global(ctx, I) {
       if (I->op != BI_OPCODE_COLLECT_I32 || I->nr_srcs < 2 ||
           I->dest[0].value >= first_reg || I->dest[0].memory ||
-          BITSET_TEST(feeds_fixed, I->dest[0].value))
+          BITSET_TEST(feeds_fixed, I->dest[0].value) ||
+          BITSET_TEST(pinned, I->dest[0].value))
          continue;
 
       bi_foreach_src(I, i) {
@@ -1031,6 +1073,7 @@ bi_coalesce_collects(bi_context *ctx, unsigned first_reg)
 
    free(rename);
    free(feeds_fixed);
+   free(pinned);
    free(skip);
    free(def);
    return any;

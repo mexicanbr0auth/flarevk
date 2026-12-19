@@ -675,8 +675,13 @@ lower_emit_vertex(nir_builder *b, nir_intrinsic_instr *intr, struct lower_gs_sta
 
          /* gl_ViewportIndex goes on to the fragment shader, which discards outside that
           * viewport's scissor (PANVK_GS_VIEWPORT_INDEX_SLOT). */
-         if (loc == VARYING_SLOT_VIEWPORT) {
-            nir_def *offset = load_slot_offset(b, st->out_offsets, PANVK_GS_VIEWPORT_INDEX_SLOT);
+         if (loc == VARYING_SLOT_VIEWPORT || loc == VARYING_SLOT_LAYER ||
+             loc == VARYING_SLOT_PRIMITIVE_ID) {
+            nir_def *offset = load_slot_offset(b, st->out_offsets,
+                                               loc == VARYING_SLOT_LAYER ? PANVK_GS_LAYER_SLOT
+                                               : loc == VARYING_SLOT_PRIMITIVE_ID
+                                                  ? PANVK_GS_PRIMID_SLOT
+                                                  : PANVK_GS_VIEWPORT_INDEX_SLOT);
             nir_push_if(b, nir_ine_imm(b, offset, PANVK_GS_SLOT_UNUSED));
             nir_def *byte = nir_iadd(b, nir_imul(b, slot, st->out_general_stride), offset);
             store_components(b, st->out_general, byte, nir_load_var(b, var));
@@ -684,10 +689,38 @@ lower_emit_vertex(nir_builder *b, nir_intrinsic_instr *intr, struct lower_gs_sta
             continue;
          }
 
-         /* Point size lives in its own fp16 buffer, and the other built-ins (layer, clip
-          * distances) have no path to the tiler here yet. */
-         /* v9+ polygon mode carries the clip distances as plain vec4 slots
-          * (build_polygon_mode_gs); a compact gl_ClipDistance still has no path. */
+         /* gl_ClipDistance and gl_CullDistance (compact float arrays): element i goes to
+          * component i % 4 of VARYING_SLOT_CLIP_DIST0 + i / 4, clip distances first, each cull
+          * distance as an indicator (1 when negative), as panvk_nir_lower_cull_vs stores them
+          * from a vertex shader. Combined arrays put gl_CullDistance right after the clip
+          * distances, in CLIP_DIST1 when there are four or more of them. */
+         const bool is_clip = loc == VARYING_SLOT_CLIP_DIST0 || loc == VARYING_SLOT_CLIP_DIST1;
+         const bool is_cull = loc == VARYING_SLOT_CULL_DIST0 || loc == VARYING_SLOT_CULL_DIST1;
+         if (var->data.compact && (is_clip || is_cull) && glsl_type_is_array(var->type)) {
+            const unsigned first =
+               (is_clip ? (loc - VARYING_SLOT_CLIP_DIST0) * 4
+                        : opts->clip_count + (loc - VARYING_SLOT_CULL_DIST0) * 4) +
+               var->data.location_frac;
+            const unsigned n = glsl_get_length(var->type);
+            for (unsigned e = 0; e < n && first + e < 8; e++) {
+               const unsigned i = first + e;
+               nir_def *v = nir_load_deref(b, nir_build_deref_array_imm(b, nir_build_deref_var(b, var), e));
+               if (v->bit_size != 32)
+                  continue;
+               if (i >= opts->clip_count)
+                  v = nir_b2f32(b, nir_flt_imm(b, v, 0.0));               nir_def *offset = load_slot_offset(b, st->out_offsets, VARYING_SLOT_CLIP_DIST0 + i / 4);
+               nir_push_if(b, nir_ine_imm(b, offset, PANVK_GS_SLOT_UNUSED));
+               nir_def *byte = nir_iadd(b, nir_imul(b, slot, st->out_general_stride),
+                                        nir_iadd_imm(b, offset, (i % 4) * 4));
+               store_components(b, st->out_general, byte, v);
+               nir_pop_if(b, NULL);
+            }
+            continue;
+         }
+
+         /* Point size lives in its own fp16 buffer, and the other built-ins (layer) have no
+          * path to the tiler here yet. v9+ polygon mode carries the clip distances as plain vec4
+          * slots (build_polygon_mode_gs). */
          if ((loc < VARYING_SLOT_VAR0 && loc != VARYING_SLOT_CLIP_DIST0 &&
               loc != VARYING_SLOT_CLIP_DIST1) ||
              var->data.compact)
@@ -865,10 +898,16 @@ emit_degenerate_fill(nir_builder *b, struct lower_gs_state *st)
    }
    nir_pop_loop(b, NULL);
 
-   /* A point has no zero-area form: the degenerate index draws whatever position its slot holds,
-    * stale memory unless the shader emits there. So on the clip-space output (v9+) the slot's
-    * position starts far outside every viewport, and the first emitted vertex overwrites it. */
-   if (opts->output_verts_per_prim == 1 && !opts->hardpos) {
+   /* The degenerate index draws whatever position its slot holds, stale memory unless the shader
+    * emits there. A point has no zero-area form, and a line or triangle on a NaN position from
+    * old memory is not reliably culled either (geometry.emit.*_emit_0 drew garbage on the G76).
+    * So the slot's position starts far outside every viewport, in clip space or screen space
+    * alike, and the first emitted vertex overwrites it. Not for the tess eval stage, which emits
+    * every vertex: with the store there tess_io.max_in_out.with_i16.permutation_1 failed. */
+   if (!opts->hardpos && !opts->tess_eval) {
+      store_components(b, st->out_pos, nir_imul_imm(b, st->out_vtx_base, opts->pos_stride),
+                       nir_imm_vec4(b, -1.0e6f, -1.0e6f, 0.0f, 1.0f));
+   } else if (!opts->hardpos && opts->output_verts_per_prim == 1) {
       nir_push_if(b, nir_ine_imm(b, st->out_clip_space, 0));
       store_components(b, st->out_pos, nir_imul_imm(b, st->out_vtx_base, opts->pos_stride),
                        nir_imm_vec4(b, -1.0e6f, -1.0e6f, 0.0f, 1.0f));
@@ -905,9 +944,18 @@ lower_gs_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       /* The counts are fixed by the worst-case allocation, so the tiler does not need them. */
       nir_instr_remove(&intr->instr);
       return true;
-   case nir_intrinsic_load_primitive_id:
-      nir_def_replace(&intr->def, st->prim_id);
+   case nir_intrinsic_load_primitive_id: {
+      /* After tessellation, gl_PrimitiveIDIn is the patch ID the tess eval shader stored with
+       * the first vertex (PANVK_GS_PRIMID_SLOT); a vertex shader never writes that slot. */
+      nir_def *offset = load_slot_offset(b, st->in_offsets, PANVK_GS_PRIMID_SLOT);
+      nir_push_if(b, nir_ine_imm(b, offset, PANVK_GS_SLOT_UNUSED));
+      nir_def *vtx = gs_input_record(b, st, nir_imm_int(b, 0));
+      nir_def *byte = nir_iadd(b, nir_imul(b, vtx, st->in_general_stride), offset);
+      nir_def *patch = load_components(b, st->in_general, byte, 1, 32);
+      nir_pop_if(b, NULL);
+      nir_def_replace(&intr->def, nir_if_phi(b, patch, st->prim_id));
       return true;
+   }
    case nir_intrinsic_load_invocation_id:
       nir_def_replace(&intr->def, st->invocation_id);
       return true;

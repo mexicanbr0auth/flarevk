@@ -14,6 +14,8 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <string.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 #include "util/log.h"
@@ -421,14 +423,37 @@ panvk_android_is_kbase(VkDevice device)
    return pan_kmod_dev_is_kbase(phys_dev->kmod.dev);
 }
 
+/*
+ * HiSilicon's gralloc (Kirin 990, HarmonyOS 4.2) still returns a compressed scanout buffer with
+ * NO_AFBC + composer usage, and the display came out corrupted; asking for CPU read as well gives
+ * a linear one (mali-panvk PR 21, measured on a P40 Pro). Kept to Kirin: the CPU read usage costs
+ * elsewhere.
+ */
+static bool
+panvk_android_needs_cpu_read_scanout(VkDevice device)
+{
+   static int kirin = -1;
+   if (kirin < 0) {
+      char hw[PROP_VALUE_MAX] = {0};
+      kirin = __system_property_get("ro.hardware", hw) > 0 && strncmp(hw, "kirin", 5) == 0;
+   }
+   return kirin && panvk_android_is_kbase(device);
+}
+
+/* GRALLOC_USAGE_SW_READ_RARELY and GRALLOC1_CONSUMER_USAGE_CPU_READ: the same bit. */
+#define PANVK_GRALLOC_USAGE_CPU_READ (1u << 1)
+
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
                                       VkImageUsageFlags imageUsage, int *grallocUsage)
 {
    VkResult result =
       vk_common_GetSwapchainGrallocUsageANDROID(device, format, imageUsage, grallocUsage);
-   if (result == VK_SUCCESS && panvk_android_is_kbase(device))
+   if (result == VK_SUCCESS && panvk_android_is_kbase(device)) {
       *grallocUsage |= MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER;
+      if (panvk_android_needs_cpu_read_scanout(device))
+         *grallocUsage |= PANVK_GRALLOC_USAGE_CPU_READ;
+   }
    return result;
 }
 
@@ -446,6 +471,8 @@ panvk_GetSwapchainGrallocUsage2ANDROID(VkDevice device, VkFormat format,
    if (result == VK_SUCCESS && panvk_android_is_kbase(device)) {
       *grallocProducerUsage |= MALI_GRALLOC_USAGE_NO_AFBC;
       *grallocConsumerUsage |= GRALLOC_USAGE_HW_COMPOSER;
+      if (panvk_android_needs_cpu_read_scanout(device))
+         *grallocConsumerUsage |= PANVK_GRALLOC_USAGE_CPU_READ;
    }
    return result;
 }

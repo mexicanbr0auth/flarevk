@@ -768,6 +768,12 @@ get_yuv_rt_formats(enum pipe_format pfmt, uint32_t *writeback,
       *writeback = MALI_YUV_WRITEBACK_FORMAT_Y8_U8_V8_420;
       *yuv_swizzle = MALI_YUV_SWIZZLE_UVYA;
       break;
+   case PIPE_FORMAT_Y8_U8V8_422_UNORM:
+      /* NV16: AHARDWAREBUFFER_FORMAT_YCbCr_422_SP, an external format resolve target. */
+      *internal = MALI_COLOR_BUFFER_INTERNAL_FORMAT_R8G8B8A8;
+      *writeback = MALI_YUV_WRITEBACK_FORMAT_Y8_U8V8_422;
+      *yuv_swizzle = MALI_YUV_SWIZZLE_UVYA;
+      break;
    case PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM:
       *internal = MALI_COLOR_BUFFER_INTERNAL_FORMAT_R10G10B10A2;
       *writeback = MALI_YUV_WRITEBACK_FORMAT_Y10X6_U10X6V10X6_420;
@@ -805,7 +811,11 @@ emit_yuv_color_attachment(const struct pan_attachment_info *att, void *payload)
       cfg.conversion_mode = MALI_YUV_CONVERSION_MODE_NO_CONVERSION;
       cfg.full_range = true;
       cfg.unsigned_cr_range = true;
-      cfg.cr_siting = MALI_YUV_CR_SITING_CENTER;
+      /* 4:2:2 halves the chroma horizontally only: CENTER (both axes) wrote wrong Cb into an
+       * NV16 buffer on the G1-Ultra, CENTER_X matches the reference. */
+      cfg.cr_siting = iview->format == PIPE_FORMAT_Y8_U8V8_422_UNORM
+                         ? MALI_YUV_CR_SITING_CENTER_X
+                         : MALI_YUV_CR_SITING_CENTER;
       cfg.plane_0_base = base[0];
       cfg.plane_1_base = base[1];
       cfg.plane_2_base = base[2];

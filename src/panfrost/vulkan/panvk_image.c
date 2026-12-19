@@ -404,6 +404,7 @@ get_pan_image_props(const struct vk_image *image, enum pipe_format pfmt,
       .nr_samples = image->samples,
       .nr_slices = image->mip_levels,
       .crc = plane == 0 && has_crc,
+      .yuv_plane = vk_format_get_ycbcr_info(image->format) != NULL,
    };
 }
 

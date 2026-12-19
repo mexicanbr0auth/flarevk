@@ -139,6 +139,15 @@ struct panvk_gs_push {
  * hardware attribute varying in pan's layout, which the emulation's buffer does not feed, so the
  * index travels in a slot Vulkan never uses and pan lays out as generic. */
 #define PANVK_GS_VIEWPORT_INDEX_SLOT VARYING_SLOT_CLIP_VERTEX
+/* gl_Layer, the same way: VARYING_SLOT_LAYER is a hardware attribute in pan's layout. Each layer
+ * of a layered render pass runs the draw again, and the fragment shader discards what the
+ * emulation sent to another layer (panvk_nir_lower_layer_fs). */
+#define PANVK_GS_LAYER_SLOT VARYING_SLOT_EDGE
+/* gl_PrimitiveID, the same way: the tiler numbers the emulation's output primitives, not the
+ * application's. A geometry shader's gl_PrimitiveID, or a tess eval shader's patch ID, travels
+ * here to the fragment shader, and a geometry shader after tessellation reads its
+ * gl_PrimitiveIDIn from its first input vertex's. */
+#define PANVK_GS_PRIMID_SLOT VARYING_SLOT_FOGC
 #define PANVK_GS_MAX_VIEWPORTS       16
 
 #define PANVK_GS_CULL_FRONT     (1u << 0)
@@ -186,6 +195,14 @@ struct panvk_gs_lower_options {
    const struct nir_xfb_info *xfb;
    /* The vertex streams the shader emits on (nir->info.gs.active_stream_mask). */
    unsigned stream_mask;
+   /* gl_ClipDistance / gl_CullDistance sizes. They are stored to VARYING_SLOT_CLIP_DIST0/1 as
+    * the vertex shader stores them, clip distances first and cull distances as indicators (see
+    * panvk_nir_lower_cull_vs), for the fragment shader to discard. */
+   unsigned clip_count;
+   unsigned cull_count;
+   /* The tess eval stage (panvk_nir_tes_to_gs): every invocation emits its one vertex, so no
+    * slot is left for the degenerate fill to park. */
+   bool tess_eval;
 };
 
 bool panvk_nir_lower_gs(struct nir_shader *nir, const struct panvk_gs_lower_options *opts);

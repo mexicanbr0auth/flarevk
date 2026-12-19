@@ -1121,7 +1121,10 @@ if with_platform_android
   # generated with hidl-gen and the SDK's aidl, and the device's own system libs to link against
   # (Android 12 ones, the oldest supported, so nothing newer is referenced).
   xclipse_gralloc = get_option('xclipse-gralloc-deps')
-  if xclipse_gralloc != ''
+  # Below Android 12 (the Android 10 build): neither backend. The deps are Android 12 libs, libui
+  # there lacks the getters, and mapper@4.0 is not on the device; the handle parsers
+  # (u_gralloc_fallback.c) describe the buffers instead, as they do wherever libui is not visible.
+  if xclipse_gralloc != '' and get_option('platform-sdk-version') >= 31
     dep_android_mapper4 = declare_dependency(
       # Flags rather than include_directories(): meson refuses an absolute path into the
       # source tree, which is where a build directory that generates these usually is.

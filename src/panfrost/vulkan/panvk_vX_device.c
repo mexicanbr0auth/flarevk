@@ -705,6 +705,8 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    device->csf.sb.count = csif_info->scoreboard_slot_count;
    device->csf.sb.all_mask = (uint16_t)BITFIELD_MASK(csif_info->scoreboard_slot_count);
 
+   static_assert(PANVK_SB_ITER_START < CS_MAX_SB_COUNT,
+                 "Insufficient SB count");
    assert(device->csf.sb.count > PANVK_SB_ITER_START);
    device->csf.sb.iter_count = device->csf.sb.count - PANVK_SB_ITER_START;
 
@@ -720,6 +722,8 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    simple_mtx_init(&device->as.lock, mtx_plain);
    simple_mtx_init(&device->polygon_gs.lock, mtx_plain);
    util_dynarray_init(&device->xfb_gs, NULL);
+   simple_mtx_init(&device->tls_stack.lock, mtx_plain);
+   list_inithead(&device->tls_stack.retired);
 
    panvk_device_init_mempools(device);
 
@@ -902,6 +906,7 @@ err_free_priv_bos:
    cleanup_va_heaps(device);
    simple_mtx_destroy(&device->as.lock);
    simple_mtx_destroy(&device->polygon_gs.lock);
+   simple_mtx_destroy(&device->tls_stack.lock);
 
 err_destroy_kdev:
    if (device->debug.decode_ctx)
@@ -939,6 +944,12 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    }
    panvk_per_arch(destroy_xfb_passthrough_gs)(device);
    simple_mtx_destroy(&device->polygon_gs.lock);
+
+   panvk_priv_bo_unref(device->tls_stack.bo[0]);
+   panvk_priv_bo_unref(device->tls_stack.bo[1]);
+   list_for_each_entry_safe(struct panvk_priv_bo, bo, &device->tls_stack.retired, node)
+      panvk_priv_bo_unref(bo);
+   simple_mtx_destroy(&device->tls_stack.lock);
 
    panvk_precomp_cleanup(device);
 #if PAN_ARCH >= 10 && PAN_ARCH < 14

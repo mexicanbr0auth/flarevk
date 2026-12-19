@@ -1723,7 +1723,23 @@ uvec4 astc_from_bc1(uvec4 blk, int off, bool rgba)
    const ivec3 e0 = astc_565(c0), e1 = astc_565(c1);
    AstcBlk b = astc_blk_init();
    const bool uses3 = (idx & (idx >> 1) & 0x55555555u) != 0u;
+   /* Which of the indices 0, 1, 2 the block uses: bits 0-2. */
+   const uint lo1 = idx & 0x55555555u, hi1 = (idx >> 1) & 0x55555555u;
+   const uint used = ((~lo1 & ~hi1 & 0x55555555u) != 0u ? 1u : 0u) | ((lo1 & ~hi1) != 0u ? 2u : 0u) |
+                     ((hi1 & ~lo1) != 0u ? 4u : 0u);
 
+   if (c0 <= c1 && uses3 && (used & (used - 1u)) == 0u) {
+      /* Black (transparent in the RGBA format) and at most one colour: both on one line, so the
+       * block is exact with black as an endpoint. */
+      const ivec3 p = used == 1u ? e0 : used == 2u ? e1 : used == 4u ? (e0 + e1 + 1) / 2 : ivec3(0);
+      b.mode = 0x042;
+      b.cem = rgba ? 12 : 8;
+      b.e1 = ivec4(p, 255);
+      /* Weight 0 for index 3, 3 for the others. */
+      const uint is3 = lo1 & hi1;
+      b.w = uvec2(~(is3 * 3u), 0u);
+      return astc_pack(b);
+   }
    if (c0 > c1) {
       b.mode = 0x042;
       for (int t = 0; t < 16; t++)
@@ -1742,9 +1758,12 @@ uvec4 astc_from_bc1(uvec4 blk, int off, bool rgba)
       b.cem = 12;
       b.ep_range = 128;
       b.w_levels = 3;
+      /* The transparent texels take the darker endpoint: they are black in the source, and an
+       * app that ignores alpha sees their colour. */
+      const uint mapc = 0x0120u | ((e0.r + e0.g + e0.b) <= (e1.r + e1.g + e1.b) ? 0u : 0x2000u);
       for (int t = 0; t < 16; t++) {
          const uint i = (idx >> uint(2 * t)) & 3u;
-         astc_w_set(b, t * 2, int((0x0120u >> (4u * i)) & 15u));
+         astc_w_set(b, t * 2, int((mapc >> (4u * i)) & 15u));
          astc_w_set(b, t * 2 + 1, i == 3u ? 0 : 2);
       }
       b.e0.a = 0;   /* alpha 0 */
@@ -1790,6 +1809,19 @@ uvec4 astc_from_bc23(uvec4 blk, bool bc3)
       const int a = bc3 ? pal[bc_bits(blk, 16 + 3 * t, 3)] : int(bc_bits(blk, 4 * t, 4)) * 17;
       amin = min(amin, a);
       amax = max(amax, a);
+   }
+   if (amin == amax) {
+      /* One alpha value: no second plane, so 8-bit endpoints and the colours exact. */
+      b.mode = 0x042;
+      b.dual = 0;
+      b.ep_range = 256;
+      b.w = uvec2(0u);
+      for (int t = 0; t < 16; t++)
+         astc_w_set(b, t, int((0x2130u >> (4u * ((idx >> uint(2 * t)) & 3u))) & 15u));
+      b.e0 = ivec4(e0, amin);
+      b.e1 = ivec4(e1, amin);
+      astc_order(b);
+      return astc_pack(b);
    }
    for (int c = 0; c < 3; c++) {
       b.e0[c] = astc_ep_near(48, e0[c]);
@@ -2519,7 +2551,8 @@ void main()
    /* 1 in 64 blocks feeds the histogram (endpoints are bytes 0-1, already read).
     * Skipped on the transcode path, which must stay ALU-free. */
 #if !defined(BC_OUT_U32X4) && !defined(BC_OUT_EAC) && !defined(BC_OUT_BC3) && \
-    !defined(BC_OUT_ASTC) && !defined(BC_OUT_EAC_R) && !defined(BC_OUT_ASTC7)
+    !defined(BC_OUT_ASTC) && !defined(BC_OUT_EAC_R) && !defined(BC_OUT_ASTC7) && \
+    !(defined(BC_OUT_UNORM8) && defined(BC_TABLES_BUFFER))
    if (((bx | by) & 7) == 0) {
       if (pc.format == BC_FMT_BC4_UNORM || pc.format == BC_FMT_BC4_SNORM) {
          bc_record_spread(blk, 0, int(bc_bits(blk, 0, 8)), int(bc_bits(blk, 8, 8)));
@@ -2571,6 +2604,15 @@ void main()
    /* BC7 -> BC3: same shape, no endpoint search. See bc_bc3_encode(). */
    bc7_decode_block(blk);
    imageStore(o_img, ivec3(c0.x >> 2, c0.y >> 2, c0.z), bc_bc3_encode());
+#elif defined(BC_OUT_UNORM8) && defined(BC_TABLES_BUFFER)
+   /* BC7 -> RGBA8 (PanVK): decoded texels as they are, no 16-entry array on the way. */
+   bc7_decode_block(blk);
+   for (int t = 0; t < 16; t++) {
+      const int lx = t & 3, ly = t >> 2;
+      if (bx * 4 + lx >= pc.extent_x || by * 4 + ly >= pc.extent_y)
+         continue;
+      imageStore(o_img, ivec3(c0.x + lx, c0.y + ly, c0.z), vec4(bc_px_get(t)) / 255.0);
+   }
 #elif defined(BC_OUT_F16) || defined(BC_OUT_RG11B10)
    if (pc.format == BC_FMT_BC6H_UF16 || pc.format == BC_FMT_BC6H_SF16) {
       bc6h_decode_store(blk, pc.format == BC_FMT_BC6H_SF16, c0, bx, by);

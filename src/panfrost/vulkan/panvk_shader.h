@@ -167,7 +167,10 @@ struct panvk_graphics_sysvals {
       aligned_u64 pos;
       aligned_u64 general;
       uint32_t instance_stride;
-      uint32_t pad;
+      /* Attributes fetched per instance: run as compute, the vertex shader passes the instance
+       * as their vertex index (the attribute unit returns instance 0 for an INSTANCE frequency
+       * outside IDVS on v14). */
+      uint32_t inst_attribs;
    } gs_io;
 #endif
 
@@ -469,6 +472,11 @@ struct panvk_shader_variant {
       uint64_t vs_xfb_info[PANVK_VS_XFB_INFO_QWORDS];
       /* Geometry shaders: writes gl_ViewportIndex (see panvk_nir_lower_viewport_scissor_fs). */
       bool writes_viewport;
+      /* Geometry and tess eval shaders: writes gl_Layer (see panvk_nir_lower_layer_fs). */
+      bool writes_layer;
+      /* Geometry shaders writing gl_PrimitiveID, and every tess eval shader (its patch ID): see
+       * PANVK_GS_PRIMID_SLOT. */
+      bool writes_primitive_id;
       /* Tess control and tess eval shaders: the execution modes, which either stage may carry
        * (enum tess_primitive_mode, enum gl_tess_spacing). The draw merges the two. */
       uint8_t tess_prim;
@@ -626,13 +634,15 @@ panvk_shader_variant_get_dev_addr(const struct panvk_shader_variant *shader)
 }
 
 #define panvk_shader_foreach_variant(__shader, __var)                          \
-   for (struct panvk_shader_variant *__var = (__shader)->variants;             \
+   for (struct panvk_shader_variant *__var = (__shader) ?                      \
+                                             (__shader)->variants : NULL;      \
         (__shader) && __var < (__shader)->variants +                           \
                    panvk_shader_num_variants((__shader)->vk.stage);            \
         ++__var)
 
 #define panvk_shader_foreach_variant_const(__shader, __var)                    \
-   for (const struct panvk_shader_variant *__var = (__shader)->variants;       \
+   for (const struct panvk_shader_variant *__var = (__shader) ?                \
+                                                   (__shader)->variants : NULL;\
         (__shader) && __var < (__shader)->variants +                           \
                    panvk_shader_num_variants((__shader)->vk.stage);            \
         ++__var)

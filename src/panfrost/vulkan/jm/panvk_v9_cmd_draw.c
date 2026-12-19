@@ -1617,11 +1617,12 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
    st.vs_res = 0;
    st.vs_fau = rast_pu.gpu;
 
-   uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
-   uint32_t layer_count = view_mask ? util_bitcount(view_mask)
-                                    : cmdbuf->state.gfx.render.layer_count;
-   for (uint32_t i = 0; i < layer_count; i++) {
-      const uint32_t layer = view_mask ? u_bit_scan(&view_mask) : i;
+   /* One draw per tiler context: the tiler routes each primitive to its layer (gl_Layer,
+    * or 0) within the 8 layers a context covers (panvk_jm_fill_tiler_ctxs). A draw per
+    * layer drew layers 0-7 several times over. */
+   const uint32_t ctx_count = panvk_jm_tiler_ctx_count(cmdbuf->state.gfx.render.layer_count);
+   for (uint32_t i = 0; i < ctx_count; i++) {
+      const uint32_t layer = i * PANVK_JM_LAYERS_PER_TILER_CTX;
       struct pan_ptr job;
       if (emit_draw_job(cmdbuf, &rast_draw, &st, layer, &job) != VK_SUCCESS)
          return;
@@ -2198,11 +2199,12 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
    st.vs_res = 0;
    st.vs_fau = rast_pu.gpu;
 
-   uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
-   uint32_t layer_count = view_mask ? util_bitcount(view_mask)
-                                    : cmdbuf->state.gfx.render.layer_count;
-   for (uint32_t i = 0; i < layer_count; i++) {
-      const uint32_t layer = view_mask ? u_bit_scan(&view_mask) : i;
+   /* One draw per tiler context: the tiler routes each primitive to its layer (gl_Layer,
+    * or 0) within the 8 layers a context covers (panvk_jm_fill_tiler_ctxs). A draw per
+    * layer drew layers 0-7 several times over. */
+   const uint32_t ctx_count = panvk_jm_tiler_ctx_count(cmdbuf->state.gfx.render.layer_count);
+   for (uint32_t i = 0; i < ctx_count; i++) {
+      const uint32_t layer = i * PANVK_JM_LAYERS_PER_TILER_CTX;
       struct pan_ptr job;
       if (emit_draw_job(cmdbuf, &rast_draw, &st, layer, &job) != VK_SUCCESS)
          return;
@@ -2268,12 +2270,12 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *dr
    if (prepare_draw(cmdbuf, draw, &st) != VK_SUCCESS)
       return;
 
-   uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
-   uint32_t layer_count = view_mask ? util_bitcount(view_mask)
-                                    : cmdbuf->state.gfx.render.layer_count;
-
-   for (uint32_t i = 0; i < layer_count; i++) {
-      const uint32_t layer = view_mask ? u_bit_scan(&view_mask) : i;
+   /* One draw per tiler context: the tiler routes each primitive to its layer (gl_Layer,
+    * or 0) within the 8 layers a context covers (panvk_jm_fill_tiler_ctxs). A draw per
+    * layer drew layers 0-7 several times over. */
+   const uint32_t ctx_count = panvk_jm_tiler_ctx_count(cmdbuf->state.gfx.render.layer_count);
+   for (uint32_t i = 0; i < ctx_count; i++) {
+      const uint32_t layer = i * PANVK_JM_LAYERS_PER_TILER_CTX;
       struct pan_ptr job;
       if (emit_draw_job(cmdbuf, draw, &st, layer, &job) != VK_SUCCESS)
          return;

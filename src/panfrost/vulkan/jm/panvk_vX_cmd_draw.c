@@ -1805,9 +1805,13 @@ prepare_draw_layer(struct panvk_cmd_buffer *cmdbuf,
       /* Without a geometry or tessellation stage the tiler reads the vertex shader's positions.
        * A vertex shader that writes none leaves them undefined, so nothing is rasterized, as on
        * the vendor driver, rather than the tiler reading whatever the buffer held. */
+      /* A geometry shader whose max_vertices cannot make one primitive (a triangle strip of
+       * two vertices) has an index list of nothing, and a tiler job over it reads indices past
+       * the allocation: the G76 hung on it (geometry.emit.*_emit_0). Its job still runs. */
       const bool writes_pos =
-         cmdbuf->state.gfx.gs.shader ||
-         pan_varying_layout_find_slot(&vs->info.varyings.formats, VARYING_SLOT_POS);
+         cmdbuf->state.gfx.gs.shader
+            ? panvk_shader_only_variant(cmdbuf->state.gfx.gs.shader)->gs.max_output_prims != 0
+            : pan_varying_layout_find_slot(&vs->info.varyings.formats, VARYING_SLOT_POS);
       bool needs_tiling =
          writes_pos &&
          (!cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable ||
@@ -1895,11 +1899,14 @@ alloc_tess_gs_io(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_data *
       panvk_shader_only_variant(cmdbuf->state.gfx.tess.tes);
    const uint32_t cap = tess_index_cap(cmdbuf, draw);
 
-   /* Every generic output of the tess eval shader, 16 bytes each, in slot order. */
+   /* Every generic output of the tess eval shader, and its clip/cull distances, 16 bytes each,
+    * in slot order. */
    uint32_t offs[VARYING_SLOT_MAX];
    uint32_t n = 0;
    for (unsigned slot = 0; slot < VARYING_SLOT_MAX; slot++)
-      offs[slot] = slot >= VARYING_SLOT_VAR0 && slot < 64 &&
+      offs[slot] = (slot >= VARYING_SLOT_VAR0 || slot == VARYING_SLOT_CLIP_DIST0 ||
+                    slot == VARYING_SLOT_CLIP_DIST1 || slot == PANVK_GS_PRIMID_SLOT) &&
+                         slot < 64 &&
                          (tes->gs.outputs_written & BITFIELD64_BIT(slot))
                       ? 16 * n++
                       : PANVK_GS_SLOT_UNUSED;
@@ -2572,6 +2579,25 @@ panvk_select_gs(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_data *d
    }
 }
 
+/* How many times the draw runs: once per view, else once per framebuffer layer, each run keeping
+ * what belongs to its layer. A geometry or tess eval shader that never writes gl_Layer sends
+ * everything to layer 0, so that draw runs once. */
+static uint32_t
+draw_layer_count(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
+   if (view_mask)
+      return util_bitcount(view_mask);
+
+   const struct panvk_shader *last =
+      cmdbuf->state.gfx.gs.app_shader ? cmdbuf->state.gfx.gs.app_shader
+                                      : cmdbuf->state.gfx.tess.tes;
+   if (last && !panvk_shader_only_variant(last)->gs.writes_layer)
+      return MIN2(cmdbuf->state.gfx.render.layer_count, 1);
+
+   return cmdbuf->state.gfx.render.layer_count;
+}
+
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
@@ -2595,6 +2621,12 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
 
    panvk_select_gs(cmdbuf, draw);
+
+   /* Too few vertices for one input primitive of the geometry shader (a triangle strip with
+    * adjacency of fewer than six): nothing runs, and the emulation's buffers would be empty. */
+   if (cmdbuf->state.gfx.gs.shader && !cmdbuf->state.gfx.tess.tes && !is_indirect_draw(draw) &&
+       !gs_prims_per_instance(draw, panvk_shader_only_variant(cmdbuf->state.gfx.gs.shader)))
+      return;
 
    result = prepare_draw(cmdbuf, draw);
    if (result != VK_SUCCESS)
@@ -2623,9 +2655,7 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
    uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
    assert(view_mask == 0 || util_bitcount(view_mask) <= batch->fb.layer_count);
-   uint32_t enabled_layer_count = view_mask
-                                     ? util_bitcount(view_mask)
-                                     : cmdbuf->state.gfx.render.layer_count;
+   uint32_t enabled_layer_count = draw_layer_count(cmdbuf);
 
    for (uint32_t i = 0; i < enabled_layer_count; i++) {
       const uint32_t layer = (view_mask != 0) ? u_bit_scan(&view_mask) : i;
@@ -2814,9 +2844,7 @@ panvk_cmd_draw_indirect(struct panvk_cmd_buffer *cmdbuf,
 
    uint32_t view_mask = cmdbuf->state.gfx.render.view_mask;
    assert(view_mask == 0 || util_bitcount(view_mask) <= batch->fb.layer_count);
-   uint32_t enabled_layer_count = view_mask
-                                     ? util_bitcount(view_mask)
-                                     : cmdbuf->state.gfx.render.layer_count;
+   uint32_t enabled_layer_count = draw_layer_count(cmdbuf);
 
    const unsigned ready_job = draw_helper_ready_job(cmdbuf);
    if (!ready_job)

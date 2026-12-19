@@ -15,6 +15,9 @@
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
 
+#include "kmod/kbase_kmod.h"
+#include "util/detect_os.h"
+
 #include "vk_util.h"
 #include "wsi_common.h"
 
@@ -67,6 +70,17 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
       physical_device->wsi_device.disable_unordered_submits = true;
    physical_device->wsi_device.can_present_on_device =
       panvk_can_present_on_device;
+
+   /* kbase outside Android's own window system is a glibc userspace on the phone (a PRoot) or a
+    * Wayland compositor inside an Android app. An X server without DRI3 and a compositor without
+    * dma-buf get CPU-image swapchains (PutImage, wl_shm) instead of no presentation at all;
+    * MESA_VK_WSI_DEBUG=sw forces them everywhere. */
+   if (pan_kmod_dev_is_kbase(physical_device->kmod.dev)) {
+#if !DETECT_OS_ANDROID
+      physical_device->wsi_device.x11_sw_fallback = true;
+#endif
+      physical_device->wsi_device.wl_sw_fallback = true;
+   }
 
    physical_device->vk.wsi_device = &physical_device->wsi_device;
 

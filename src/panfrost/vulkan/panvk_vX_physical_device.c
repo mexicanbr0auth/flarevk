@@ -238,6 +238,7 @@ panvk_per_arch(get_physical_device_extensions)(
       /* Captured from the geometry shader emulation (panvk_nir_lower_gs.c). */
       .EXT_transform_feedback = true,
       .EXT_vertex_attribute_divisor = true,
+      .EXT_vertex_attribute_robustness = true,
       .EXT_vertex_input_dynamic_state = true,
       .EXT_ycbcr_2plane_444_formats = PAN_ARCH >= 10,
       .EXT_ycbcr_image_arrays = PAN_ARCH >= 10,
@@ -449,7 +450,10 @@ panvk_per_arch(get_physical_device_features)(
       .descriptorBindingUniformTexelBufferUpdateAfterBind = PAN_ARCH >= 9,
       .descriptorBindingStorageTexelBufferUpdateAfterBind = PAN_ARCH >= 9,
       .descriptorBindingUpdateUnusedWhilePending = PAN_ARCH >= 9,
-      .descriptorBindingPartiallyBound = PAN_ARCH >= 9,
+      /* On Bifrost the descriptors a shader may use are copied into per-draw tables without
+       * being looked at, and the GPU reads an entry only when the shader uses it, so one
+       * that was never written is as harmless there as in the set. */
+      .descriptorBindingPartiallyBound = true,
       .descriptorBindingVariableDescriptorCount = true,
       .runtimeDescriptorArray = true,
       .samplerFilterMinmax = PAN_ARCH >= 10,
@@ -535,6 +539,9 @@ panvk_per_arch(get_physical_device_features)(
 
       /* VK_KHR_maintenance9 */
       .maintenance9 = true,
+
+      /* VK_EXT_vertex_attribute_robustness */
+      .vertexAttributeRobustness = true,
 
       /* VK_KHR_maintenance10 */
       .maintenance10 = true,
@@ -765,7 +772,10 @@ panvk_per_arch(get_physical_device_features)(
       .nestedCommandBufferSimultaneousUse = PAN_ARCH >= 10,
 
       /* VK_EXT_map_memory_placed */
-      .memoryMapPlaced = true,
+      /* kbase maps its own memory where it likes: placed maps need dma-buf backed memory. */
+      .memoryMapPlaced =
+         !pan_kmod_dev_is_kbase(device->kmod.dev) ||
+         (device->kmod.dev->props.supported_bo_flags & PAN_KMOD_BO_FLAG_KBASE_PLACEABLE),
       .memoryMapRangePlaced = false,
       .memoryUnmapReserve = true,
 
@@ -918,12 +928,17 @@ panvk_per_arch(get_physical_device_properties)(
       .maxImageDimension2D = (1 << 16),
       .maxImageDimension3D = (1 << 16),
       .maxImageDimensionCube = (1 << 16),
-      .maxImageArrayLayers = (1 << 16),
+      .maxImageArrayLayers = PANVK_MAX_ARRAY_LAYERS,
       .maxTexelBufferElements = UINT64_C(1) << (util_logbase2(panvk_get_max_buffer_size(device) / 16)),
-      /* Each uniform entry is 16-byte and the number of entries is encoded in a
-       * 12-bit field, with the minus(1) modifier, which gives 2^20.
+      /* PAN_ARCH < 9:
+       *   Each uniform entry is 16-byte and the number of entries is encoded in a
+       *   12-bit field, with the minus(1) modifier, which gives 2^16.
+       * PAN_ARCH >= 9:
+       *   A UBO is a generic Buffer descriptor with a 32-bit size field and loads
+       *   use a 32-bit offset. Use 2^31 as descriptor writes do align(range, 16),
+       *   which would overflow if UINT32_MAX is used.
        */
-      .maxUniformBufferRange = 1 << 20,
+      .maxUniformBufferRange = PAN_ARCH >= 9 ? (1u << 31) : (1 << 16),
       /* Storage buffer access is lowered to globals, so there's no limit here,
        * except for the SW-descriptor we use to encode storage buffer
        * descriptors, where the size is a 32-bit field.

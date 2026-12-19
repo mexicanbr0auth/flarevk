@@ -74,6 +74,17 @@ struct panvk_device {
     * path has [0] only. */
    struct panvk_priv_bo *tiler_heap[2];
    unsigned tiler_heap_next;
+   /* kbase JM: the thread stacks of every batch, one per tiler heap like the heaps above ([0]
+    * also for a batch with no heap or a stack over PANVK_KBASE_SHARED_STACK_MAX), grown to the
+    * largest any batch asked for. One queue, and its atoms only overlap across tiler heaps, so
+    * no two batches on one stack run at once, whichever command buffers they are in. A stack
+    * that was outgrown stays in retired until the device goes: recorded batches point at it.
+    * Stack sizes are powers of two, so the retired ones add up to less than the current one. */
+   struct {
+      simple_mtx_t lock;
+      struct panvk_priv_bo *bo[2];
+      struct list_head retired;
+   } tls_stack;
    struct panvk_priv_bo *sample_positions;
    /* v6/v7 tessellation: the domain points and index buffers the tessellator writes, reused by
     * every batch (see panlib_tess_prefix_sum). */

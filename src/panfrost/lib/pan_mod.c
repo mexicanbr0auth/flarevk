@@ -962,6 +962,10 @@ pan_mod_linear_init_slice_layout(
       mip_extent_el = mip_extent_px;
    }
 
+   /* An Android YV12 buffer has 16-byte aligned rows (Y stride = ALIGN(width, 16)). */
+   if (use_explicit_layout && props->yuv_plane && PAN_ARCH >= 7)
+      align_mask = MIN2(align_mask, 15);
+
    if (use_explicit_layout) {
       unsigned width_from_wsi_row_stride =
          layout_constraints->wsi_row_pitch_B / fmt_blksize_B;
@@ -977,7 +981,9 @@ pan_mod_linear_init_slice_layout(
       slayout->tiled_or_linear.row_stride_B =
          layout_constraints->wsi_row_pitch_B;
       if (slayout->tiled_or_linear.row_stride_B & align_mask) {
-         mesa_loge("WSI pitch not properly aligned");
+         mesa_loge("WSI pitch not properly aligned: %s plane %u, %u bytes, needs %u",
+                   util_format_short_name(props->format), plane_idx,
+                   slayout->tiled_or_linear.row_stride_B, align_mask + 1);
          return false;
       }
 

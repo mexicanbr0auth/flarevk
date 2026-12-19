@@ -40,7 +40,10 @@ MediaTek), and a tester's G615 phone.
 - Direct3D 12: on Valhall, everything vkd3d-proton requires, plus `VK_EXT_descriptor_heap`; on
   Bifrost, Wine's own d3d12 (upstream vkd3d) at feature level 11_0.
 - BCn textures: emulated where the GPU does not decode them (BC4-BC7 on the G52, which decodes
-  BC1-BC3; all of them on the G76, which decodes none), native where it does.
+  BC1-BC3; all of them on the G76, which decodes none), native where it does. Emulated BC7 is
+  decoded to RGBA8, exact but four times the memory of the BC7 data.
+- Memory exported as a dma-buf (`VK_KHR_external_memory_fd`, `VK_EXT_external_memory_dma_buf`) and
+  `VK_EXT_map_memory_placed`, on buffers from the system dma-buf heap or ION.
 - Timestamp queries on every GPU, and pipeline statistics queries (counted on the CPU, for direct
   draws and dispatches).
 - 16-bit arithmetic for `mediump` / `RelaxedPrecision` shader code.
@@ -83,7 +86,7 @@ Tools:
 | Tool | Version | Notes |
 |---|---|---|
 | Linux or WSL | | the host tools need LLVM |
-| Android NDK | r29 tested | the API 31 aarch64 compiler and `llvm-strip` |
+| Android NDK | r29 or newer (r28 fails in the gralloc code: its libc++ reads the `__config_site` macros differently) | the API 31 aarch64 compiler and `llvm-strip` |
 | Meson | 1.4.0 or newer | |
 | Ninja | any recent | |
 | Python | 3.10 or newer | with `mako`, `packaging` and `pyyaml` |
@@ -118,6 +121,88 @@ gralloc link stubs, builds the driver into `build-android/` (set `BUILD_DIR` to 
 it, and writes a package to `dist/`: a zip with `meta.json`, `libvulkan_panfrost.so` and
 `NOTICE.txt`, for emulators and launchers that load custom Vulkan drivers from a zip.
 
+### Bannerlator (Wayland)
+
+```sh
+./build-wayland.sh /path/to/android-ndk
+```
+
+Builds the same driver with the Wayland window-system integration as well, for Bannerlator's
+Wayland mode, and writes `dist/mali-panvk-wayland-<version>-<commit>.zip`. Import that zip in
+Bannerlator both as a GPU driver and as the Wayland game driver: it is one file for both. It
+contains the driver as `libvulkan_freedreno_radv.so` (the only file name Bannerlator's Wayland
+importer accepts) and `libwayland-client.so`, `libffi.so` and `libandroid-support.so` from the
+Termux repository, which the script downloads.
+
+This build needs a Linux x86-64 machine (WSL works) with `patchelf`, `curl`, `ar` and `tar` on top
+of the tools above. The build goes to `build-android-wayland/` (`BUILD_DIR` changes it). It was
+built and loaded on a phone; it has not been run in Bannerlator's Wayland mode by us.
+
+### Linux (glibc): Termux PRoot distributions and DroidDeck
+
+```sh
+./build-glibc.sh                        # inside the distribution on the phone
+./build-glibc.sh aarch64-linux-gnu.ini  # cross build from an x86-64 Linux machine
+```
+
+Builds the driver as a regular glibc Linux driver with X11 and Wayland presentation, for Debian,
+Ubuntu and other distributions under Termux and proot-distro, and for DroidDeck. It still talks
+to the phone's kbase driver (`/dev/mali0`). It writes
+`dist/mali-panvk-glibc-<version>-<commit>.zip` with the driver, its Vulkan ICD file, `install.sh`,
+`meta.json` (DroidDeck imports the zip as a Linux Vulkan driver), a short README and the notices.
+The build goes to `build-glibc/` (`BUILD_DIR` changes it; `MESON_ARGS` adds configure options).
+
+On top of the tools above (the host tools are built first here too, so LLVM is needed), the
+build needs the X11 and Wayland development packages of the distribution:
+
+```sh
+apt install libx11-xcb-dev libxcb1-dev libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev \
+   libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libxrandr-dev libxshmfence-dev \
+   libwayland-dev libwayland-bin
+```
+
+It also downloads wayland-protocols 1.41 at the first configure.
+
+To cross build, use an arm64 Debian or Ubuntu root filesystem that has those packages and a
+Meson cross file:
+
+```ini
+[binaries]
+c = ['clang', '--target=aarch64-linux-gnu', '--sysroot=/path/to/arm64-root']
+cpp = ['clang++', '--target=aarch64-linux-gnu', '--sysroot=/path/to/arm64-root']
+c_ld = 'lld'
+cpp_ld = 'lld'
+ar = 'llvm-ar'
+strip = 'llvm-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+sys_root = '/path/to/arm64-root'
+pkg_config_libdir = ['/path/to/arm64-root/usr/lib/aarch64-linux-gnu/pkgconfig',
+                     '/path/to/arm64-root/usr/share/pkgconfig']
+
+[host_machine]
+system = 'linux'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+```
+
+The `wayland-scanner` that generates the protocol code has to be the version of the root
+filesystem's libwayland: code from a newer scanner calls functions an older libwayland does not
+have, and the driver then fails to load. If the build machine's own scanner is a different version,
+build that version of `wayland-scanner` and name it:
+
+```sh
+WAYLAND_SCANNER=/path/to/wayland-scanner ./build-glibc.sh aarch64-linux-gnu.ini
+```
+
+The driver needs the glibc and the libwayland-client of the root filesystem it was built against,
+or newer: build against Debian 11 (glibc 2.31, libwayland 1.18) to run on Debian 11, Ubuntu 20.04
+and everything newer. The packaged `README.txt` covers installing and running it. The glibc
+driver was run on a phone without a window (memory export, placed maps, texture decoding);
+presentation on a screen has not been tested by us yet.
+
 ## Runtime switches
 
 | Environment | Effect |
@@ -125,6 +210,7 @@ it, and writes a package to `dist/`: a zip with `meta.json`, `libvulkan_panfrost
 | `PANVK_DEBUG=startup` | logs why the device could not be created |
 | `PANVK_FORCE_IDVS=1` | turns index-driven vertex shading back on (off by default on Bifrost) |
 | `PANVK_NO_MEDIUMP=1` | compiles `mediump` shader code at 32 bits |
+| `PANVK_BC7_COMPACT=1` | keeps emulated BC7 textures in a block format (ASTC 4x4, or BC3 where the GPU decodes it): a quarter of the memory, visibly lossy |
 | `MESA_SHADER_CACHE_DISABLE=true` | turns the disk shader cache off |
 | `MESA_LOG=file` | writes the driver's log, including the details of a GPU fault, to a file |
 

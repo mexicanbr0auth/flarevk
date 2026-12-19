@@ -59,23 +59,7 @@ panvk_queue_prepare_batch(struct panvk_batch *batch)
       memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
              sizeof(batch->tiler.heap_templ));
 
-      struct mali_tiler_context_packed *ctxs = batch->tiler.ctx_descs.cpu;
-
-#if PAN_ARCH >= 9
-      unsigned num_tds = DIV_ROUND_UP(batch->fb.layer_count, 8);
-#else
-      unsigned num_tds = batch->fb.layer_count;
-#endif
-      for (uint32_t i = 0; i < num_tds; i++) {
-         memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
-#if PAN_ARCH >= 9
-         uint32_t td_base = i * 8;
-         uint32_t layers_in_td = MIN2(batch->fb.layer_count - td_base, 8);
-         int32_t layer_offset = -(int32_t)td_base;
-         ctxs[i].opaque[4] = util_bitpack_uint(layers_in_td - 1, 0, 7) |
-                             util_bitpack_sint(layer_offset, 8, 16);
-#endif
-      }
+      panvk_jm_fill_tiler_ctxs(batch, batch->fb.layer_count);
    }
 }
 
@@ -122,7 +106,11 @@ panvk_kbase_chunk_done(void *data, bool ok)
 }
 
 /* On the kmod's event thread, when every atom of the submission has reported. The command
- * buffers cannot have been reset or freed yet: they are pending until the signals below. */
+ * buffers cannot have been reset or freed yet: they are pending until the signals below.
+ *
+ * A job fault is logged, not turned into a lost device: kbase keeps the context usable, and
+ * the known faulting cases (CTS clipping with adjacency, ...) would otherwise end the process,
+ * as would a game's one bad draw. Only work the kernel refused loses the queue (kbase_failed). */
 static void
 panvk_kbase_submit_done(void *data, bool ok)
 {
@@ -196,7 +184,9 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
       last_seq = MAX2(last_seq, d->cmdbufs[j]->kbase_seq);
    }
 
-   /* Waiting for the largest sequence also drains every earlier sequence. */
+   /* Their batches are reset below if they ran before, which must not happen under a GPU still
+    * running a previous submission of them (simultaneous use). Waiting for the newest sequence
+    * drains every older one too. */
    if (last_seq)
       pan_kmod_kbase_wait_seq(dev->kmod.dev, last_seq);
 
@@ -222,8 +212,10 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
                restored = false;
             }
             if (!pan_kmod_kbase_submit_async(dev->kmod.dev, atoms, nr_atoms, NULL,
-                                             panvk_kbase_chunk_done, queue))
+                                             panvk_kbase_chunk_done, queue)) {
+               mesa_loge("panvk: the kbase submission was refused");
                p_atomic_set(&queue->kbase_failed, 1);
+            }
             nr_atoms = 0;
          }
 
@@ -305,8 +297,10 @@ panvk_queue_submit_kbase_chain(struct panvk_gpu_queue *queue, struct vk_queue_su
    const uint64_t seq = pan_kmod_kbase_submit_async(
       dev->kmod.dev, atoms, nr_atoms, nr_signals ? &fence : NULL, panvk_kbase_submit_done, d);
    if (!seq) {
-      /* Earlier chunks may still access these command buffers. */
+      /* Chunks sent ahead may still use these command buffers: let them finish, then signal
+       * anyway so nothing waits forever on work that was never sent. The queue is lost. */
       pan_kmod_kbase_wait_seq(dev->kmod.dev, 0);
+      p_atomic_set(&queue->kbase_failed, 1);
       panvk_kbase_submit_done(d, false);
       if (refresh)
          panvk_per_arch(bc_emu_refresh_end)(dev, refresh, NULL, 0);
@@ -768,8 +762,9 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
 
    if (p_atomic_read(&queue->kbase_failed)) {
       struct panvk_device *dev = to_panvk_device(vk_queue->base.device);
-      /* Drain callbacks before the application can tear down command buffers. */
-      pan_kmod_kbase_wait_seq(dev->kmod.dev, 0);
+      /* Drain the completions before the application can free command buffers. */
+      if (pan_kmod_dev_is_kbase(dev->kmod.dev))
+         pan_kmod_kbase_wait_seq(dev->kmod.dev, 0);
       return vk_queue_set_lost(vk_queue, "kbase JM submission failed");
    }
 

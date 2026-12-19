@@ -2790,6 +2790,48 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       return;
    }
 
+   case nir_op_extract_u8:
+   case nir_op_extract_i8: {
+      bi_index s0 = bi_alu_src_index(b, instr->src[0], comps);
+      if (sz == 32) {
+         assert(comps == 1 && "should be scalarized");
+         unsigned byte = nir_alu_src_as_uint(instr->src[1]);
+         if (instr->op == nir_op_extract_i8)
+            bi_s8_to_s32_to(b, dst, bi_byte(s0, byte));
+         else
+            bi_u8_to_u32_to(b, dst, bi_byte(s0, byte));
+      } else if (sz == 16) {
+         assert(comps <= 2);
+         const unsigned byte_x = nir_alu_src_comp_as_uint(instr->src[1], 0);
+         const unsigned byte_y = comps == 1 ? byte_x :
+                                 nir_alu_src_comp_as_uint(instr->src[1], 1);
+         assert(byte_x < 2 && byte_y < 2);
+
+         /* Construct the swizzle for the select.  We know it's valid because
+          * it's guaranteed to be a BXXYY swizzle, even when composed with
+          * s0.swizzle.
+          */
+         enum bi_swizzle swizzle = BI_SWIZZLE_H01;
+         const unsigned bytes[4] = { byte_x, byte_x, 2 + byte_y, 2 + byte_y };
+         bool valid = bi_swizzle_from_byte_channels(bytes, &swizzle);
+         assert(valid);
+
+         valid = bi_try_compose_swizzles(&swizzle, swizzle, s0.swizzle);
+         assert(valid);
+
+         bi_index src = s0;
+         src.swizzle = swizzle;
+
+         if (instr->op == nir_op_extract_i8)
+            bi_v2s8_to_v2s16_to(b, dst, src);
+         else
+            bi_v2u8_to_v2u16_to(b, dst, src);
+      } else {
+         UNREACHABLE("should be lowered");
+      }
+      return;
+   }
+
    default:
       break;
    }
@@ -2904,47 +2946,6 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       assert(sz <= 32);
       bi_mux_to(b, sz, dst, s2, s1, s0, BI_MUX_INT_ZERO);
       break;
-
-   case nir_op_extract_u8:
-   case nir_op_extract_i8: {
-      if (sz == 32) {
-         assert(comps == 1 && "should be scalarized");
-         unsigned byte = nir_alu_src_as_uint(instr->src[1]);
-         if (instr->op == nir_op_extract_i8)
-            bi_s8_to_s32_to(b, dst, bi_byte(s0, byte));
-         else
-            bi_u8_to_u32_to(b, dst, bi_byte(s0, byte));
-      } else if (sz == 16) {
-         assert(comps <= 2);
-         const unsigned byte_x = nir_alu_src_comp_as_uint(instr->src[1], 0);
-         const unsigned byte_y = comps == 1 ? byte_x :
-                                 nir_alu_src_comp_as_uint(instr->src[1], 1);
-         assert(byte_x < 2 && byte_y < 2);
-
-         /* Construct the swizzle for the select.  We know it's valid because
-          * it's guaranteed to be a BXXYY swizzle, even when composed with
-          * s0.swizzle.
-          */
-         enum bi_swizzle swizzle = BI_SWIZZLE_H01;
-         const unsigned bytes[4] = { byte_x, byte_x, 2 + byte_y, 2 + byte_y };
-         bool valid = bi_swizzle_from_byte_channels(bytes, &swizzle);
-         assert(valid);
-
-         valid = bi_try_compose_swizzles(&swizzle, swizzle, s0.swizzle);
-         assert(valid);
-
-         bi_index src = s0;
-         src.swizzle = swizzle;
-
-         if (instr->op == nir_op_extract_i8)
-            bi_v2s8_to_v2s16_to(b, dst, src);
-         else
-            bi_v2u8_to_v2u16_to(b, dst, src);
-      } else {
-         UNREACHABLE("should be lowered");
-      }
-      break;
-   }
 
    case nir_op_extract_u16:
    case nir_op_extract_i16: {
@@ -3630,6 +3631,37 @@ emit_block(bi_context *ctx, nir_block *block)
    return ctx->current_block;
 }
 
+/* if (x != 0) / if (x == 0) on a 32-bit scalar x: branch on x itself with
+ * BRANCHZ.i32 instead of materialising the ICMP result and branching on that
+ * (kraid 6d8adf3a447). The branch skips to the else block when the condition
+ * is false. Bifrost only: Valhall's BRANCHZ tests 16 bits. */
+static bi_instr *
+bi_emit_fused_if_branch(bi_builder *b, bi_context *ctx, nir_if *nif)
+{
+   if (ctx->arch >= 9)
+      return NULL;
+
+   nir_alu_instr *alu = nir_def_as_alu_or_null(nif->condition.ssa);
+   if (!alu || (alu->op != nir_op_ine_pan && alu->op != nir_op_ieq_pan))
+      return NULL;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_alu_src *zero = &alu->src[1 - i];
+      nir_alu_src *val = &alu->src[i];
+
+      if (!nir_src_is_const(zero->src) || nir_alu_src_as_uint(*zero) != 0)
+         continue;
+      if (nir_src_bit_size(val->src) != 32 || nir_src_num_components(val->src) != 1 ||
+          val->swizzle[0] != 0)
+         continue;
+
+      return bi_branchz_i32(b, bi_src_index(&val->src), bi_zero(),
+                            alu->op == nir_op_ine_pan ? BI_CMPF_EQ : BI_CMPF_NE);
+   }
+
+   return NULL;
+}
+
 static void
 emit_if(bi_context *ctx, nir_if *nif)
 {
@@ -3637,9 +3669,10 @@ emit_if(bi_context *ctx, nir_if *nif)
 
    /* Speculatively emit the branch, but we can't fill it in until later */
    bi_builder _b = bi_init_builder(ctx, bi_after_block(ctx->current_block));
-   bi_instr *then_branch =
-      bi_branchz_i16(&_b, bi_half(bi_src_index(&nif->condition), false),
-                     bi_zero(), BI_CMPF_EQ);
+   bi_instr *then_branch = bi_emit_fused_if_branch(&_b, ctx, nif);
+   if (!then_branch)
+      then_branch = bi_branchz_i16(&_b, bi_half(bi_src_index(&nif->condition), false),
+                                   bi_zero(), BI_CMPF_EQ);
 
    /* Emit the two subblocks. */
    bi_block *then_block = emit_cf_list(ctx, &nif->then_list);

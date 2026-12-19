@@ -830,18 +830,19 @@ vk_ahb_format_to_image_format(uint32_t ahb_format)
       return VK_FORMAT_D32_SFLOAT_S8_UINT;
    case AHARDWAREBUFFER_FORMAT_S8_UINT:
       return VK_FORMAT_S8_UINT;
-#if ANDROID_API_LEVEL >= 33
-   case AHARDWAREBUFFER_FORMAT_R8_UNORM:
+   /* The values, not the NDK names: a driver built for an older API level still meets these
+    * buffers on a newer Android (R16_UINT from a Tab S12+ allocator fell to the external format
+    * path in a build for API 29). */
+   case 0x38: /* AHARDWAREBUFFER_FORMAT_R8_UNORM, API 33 */
       return VK_FORMAT_R8_UNORM;
-#endif
    case AHARDWAREBUFFER_FORMAT_Y8:
       return VK_FORMAT_R8_UNORM;
-#if ANDROID_API_LEVEL >= 34
-   case AHARDWAREBUFFER_FORMAT_R16_UINT:
+   case 0x39: /* AHARDWAREBUFFER_FORMAT_R16_UINT, API 34 */
       return VK_FORMAT_R16_UINT;
-   case AHARDWAREBUFFER_FORMAT_R16G16_UINT:
+   case 0x3a: /* AHARDWAREBUFFER_FORMAT_R16G16_UINT, API 34 */
       return VK_FORMAT_R16G16_UINT;
-#endif
+   case 0x3b: /* AHARDWAREBUFFER_FORMAT_R10G10B10A10_UNORM, API 34 */
+      return VK_FORMAT_R10X6G10X6B10X6A10X6_UNORM_4PACK16;
    case AHARDWAREBUFFER_FORMAT_B8G8R8A8_UNORM:
       return VK_FORMAT_B8G8R8A8_UNORM;
    default:
@@ -908,6 +909,7 @@ vk_external_format_to_efr_format(VkFormat external_format)
    switch (external_format) {
    case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
    case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
+   case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
       return VK_FORMAT_R8G8B8A8_UNORM;
    case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
       return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
@@ -1231,6 +1233,10 @@ get_ahb_buffer_format_properties2(
    case DRM_FORMAT_NV12:
       external_format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
       break;
+   case DRM_FORMAT_NV16:
+      /* AHARDWAREBUFFER_FORMAT_YCbCr_422_SP on the Tab S12+ (MediaTek ARM gralloc). */
+      external_format = VK_FORMAT_G8_B8R8_2PLANE_422_UNORM;
+      break;
    case DRM_FORMAT_P010:
       external_format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16;
       break;
@@ -1238,8 +1244,15 @@ get_ahb_buffer_format_properties2(
       external_format = VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16;
       break;
    case DRM_FORMAT_XBGR8888:
-      /* This can be resolved from IMPLEMENTATION_DEFINED AHB format */
+   case DRM_FORMAT_ABGR8888:
+      /* This can be resolved from IMPLEMENTATION_DEFINED AHB format; MediaTek's gralloc
+       * reports ABGR8888 for it. */
       external_format = VK_FORMAT_R8G8B8A8_UNORM;
+      break;
+   case DRM_FORMAT_R16:
+      /* AHARDWAREBUFFER_FORMAT_RAW16 on MediaTek's gralloc: raw 16-bit sensor values, which
+       * CTS reads back as UINT16. */
+      external_format = VK_FORMAT_R16_UINT;
       break;
    default:
       mesa_loge("Unsupported external DRM format: %d", info.drm_fourcc);

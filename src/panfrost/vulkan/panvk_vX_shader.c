@@ -227,78 +227,50 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
 
 #if PAN_ARCH < 9
 static bool
-lower_gl_pos_layer_writes(nir_builder *b, nir_instr *instr, void *data)
-{
-   if (instr->type != nir_instr_type_intrinsic)
-      return false;
-
-   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-
-   if (intr->intrinsic != nir_intrinsic_copy_deref)
-      return false;
-
-   nir_variable *dst_var = nir_intrinsic_get_var(intr, 0);
-   nir_variable *src_var = nir_intrinsic_get_var(intr, 1);
-
-   if (!dst_var || dst_var->data.mode != nir_var_shader_out || !src_var ||
-       src_var->data.mode != nir_var_shader_temp)
-      return false;
-
-   if (dst_var->data.location == VARYING_SLOT_LAYER) {
-      /* We don't really write the layer, we just make sure primitives are
-       * discarded if gl_Layer doesn't match the layer passed to the draw.
-       */
-      b->cursor = nir_instr_remove(instr);
-      return true;
-   }
-
-   if (dst_var->data.location == VARYING_SLOT_POS) {
-      nir_variable *temp_layer_var = data;
-      nir_variable *temp_pos_var = src_var;
-
-      b->cursor = nir_before_instr(instr);
-      nir_def *layer = nir_load_var(b, temp_layer_var);
-      nir_def *pos = nir_load_var(b, temp_pos_var);
-      nir_def *inf_pos = nir_imm_vec4(b, INFINITY, INFINITY, INFINITY, 1.0f);
-      nir_def *ref_layer = load_sysval(b, graphics, 32, layer_id);
-
-      nir_store_var(b, temp_pos_var,
-                    nir_bcsel(b, nir_ieq(b, layer, ref_layer), pos, inf_pos),
-                    0xf);
-      return true;
-   }
-
-   return false;
-}
-
-static bool
 lower_layer_writes(nir_shader *nir)
 {
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       return false;
 
-   nir_variable *temp_layer_var = NULL;
-   bool has_layer_var = false;
+   nir_variable *layer_var = NULL;
+   nir_variable *pos_var = NULL;
 
-   nir_foreach_variable_with_modes(var, nir,
-                                   nir_var_shader_out | nir_var_shader_temp) {
-      if (var->data.mode == nir_var_shader_out &&
-          var->data.location == VARYING_SLOT_LAYER)
-         has_layer_var = true;
+   nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
+      if (var->data.location == VARYING_SLOT_LAYER)
+         layer_var = var;
 
-      if (var->data.mode == nir_var_shader_temp &&
-          var->data.location == VARYING_SLOT_LAYER)
-         temp_layer_var = var;
+      if (var->data.location == VARYING_SLOT_POS)
+         pos_var = var;
    }
 
-   if (!has_layer_var)
-      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!layer_var || !pos_var)
+      return nir_no_progress(impl);
 
-   assert(temp_layer_var);
+   /* Clear nir_variable_data and make it a temporary */
+   layer_var->data = (nir_variable_data) {
+      .mode = nir_var_shader_temp,
+   };
 
-   return nir_shader_instructions_pass(nir, lower_gl_pos_layer_writes,
-                                       nir_metadata_control_flow,
-                                       temp_layer_var);
+   nir_builder b = nir_builder_create(impl);
+   nir_foreach_pred(block, impl->end_block) {
+      b.cursor = nir_after_block_before_jump(block);
+
+      nir_def *layer = nir_load_var(&b, layer_var);
+      nir_def *ref_layer = load_sysval(&b, graphics, 32, layer_id);
+
+      nir_push_if(&b, nir_ine(&b, layer, ref_layer));
+      nir_def *inf_pos = nir_imm_vec4(&b, INFINITY, INFINITY, INFINITY, 1.0f);
+      nir_store_var(&b, pos_var, inf_pos, 0xf);
+      nir_pop_if(&b, NULL);
+   }
+
+   nir_progress(true, impl, nir_metadata_none);
+
+   /* Finally, fix up any references to layer, which is now a temporary */
+   nir_fixup_deref_modes(nir);
+
+   return true;
 }
 #endif
 
@@ -506,15 +478,21 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_opt_vectorize_io_vars, nir_var_shader_out);
 
+#if PAN_ARCH < 9
+   /* This needs to be done before lower_io_vars_to_temporaries, because we
+    * generate additional writes to gl_Position and we want those to be
+    * collected into one by lower_io_vars_to_temporaries.
+    *
+    * Not for the emulated stages: they run as compute, have no graphics layer_id, and a
+    * geometry shader writes the layer per vertex. The emulation carries it in
+    * PANVK_GS_LAYER_SLOT and the fragment shader discards (panvk_nir_lower_layer_fs).
+    */
+   if (nir->info.stage != MESA_SHADER_GEOMETRY && nir->info.stage != MESA_SHADER_TESS_EVAL)
+      NIR_PASS(_, nir, lower_layer_writes);
+#endif
+
    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries,
             nir_shader_get_entrypoint(nir), nir_var_shader_out);
-
-#if PAN_ARCH < 9
-   /* This needs to be done just after the io_to_temporaries pass, because we
-    * rely on out temporaries to collect the final layer_id value.
-    */
-   NIR_PASS(_, nir, lower_layer_writes);
-#endif
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_split_var_copies);
@@ -1133,7 +1111,11 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
        * then let nir_opt_non_uniform_access figure out which ones can really
        * be nonuniform based on divergence analysis */
       NIR_PASS(_, nir, nir_shader_instructions_pass,
-               mark_all_access_non_uniform, nir_metadata_all, NULL);
+               mark_all_access_non_uniform,
+               nir_metadata_control_flow |
+                  nir_metadata_live_defs |
+                  nir_metadata_instr_index,
+               NULL);
    }
 #endif
 
@@ -1266,7 +1248,9 @@ v9_gs_record_layout(uint64_t written, uint32_t *offsets)
       offsets[i] = PANVK_GS_SLOT_UNUSED;
    u_foreach_bit64(loc, written) {
       if ((loc < VARYING_SLOT_VAR0 && loc != PANVK_GS_VIEWPORT_INDEX_SLOT &&
-           loc != VARYING_SLOT_CLIP_DIST0 && loc != VARYING_SLOT_CLIP_DIST1) ||
+           loc != PANVK_GS_PRIMID_SLOT && loc != PANVK_GS_LAYER_SLOT &&
+           loc != VARYING_SLOT_CLIP_DIST0 &&
+           loc != VARYING_SLOT_CLIP_DIST1) ||
           loc >= 64)
          continue;
       offsets[loc] = stride;
@@ -1314,6 +1298,27 @@ v9_lower_vs_to_record(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       b->cursor = nir_before_instr(&intr->instr);
       nir_def_replace(&intr->def, nir_load_raw_vertex_id(b));
       return true;
+   case nir_intrinsic_load_input: {
+      /* As pan_nir_lower_vs_inputs, but a per-instance attribute (gs_io.inst_attribs, emitted
+       * with a vertex frequency) is indexed by the instance. */
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def *handle = nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
+      nir_def *inst = nir_load_instance_id(b);
+      nir_def *per_inst = nir_i2b(
+         b, nir_iand_imm(b, nir_ushr(b, load_sysval(b, graphics, 32, gs_io.inst_attribs), handle),
+                         1));
+      nir_def *vtx = nir_bcsel(b, per_inst, inst, nir_load_raw_vertex_id(b));
+      nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
+      if (dest_type == nir_type_uint32 || dest_type == nir_type_int32)
+         dest_type = 32;
+      const unsigned component = nir_intrinsic_component(intr);
+      nir_def *res = nir_load_attr_pan(b, intr->num_components + component, intr->def.bit_size,
+                                       vtx, inst, handle, .dest_type = dest_type,
+                                       .io_semantics = nir_intrinsic_io_semantics(intr));
+      res = nir_shift_channels(b, res, -(int)component, intr->num_components);
+      nir_def_replace(&intr->def, res);
+      return true;
+   }
    case nir_intrinsic_store_output:
       break;
    default:
@@ -1494,12 +1499,24 @@ v9_build_gs_rast(struct panvk_device *dev, const struct v9_gs_out *outs, unsigne
    }
    nir_store_var(&b, pos, clip, 0xf);
 
+   /* gl_Layer (v10+): the tiler sends the primitive to that layer's tiler context. */
+   if (gs->gs.writes_layer && gs->gs.rec_offsets[PANVK_GS_LAYER_SLOT] != PANVK_GS_SLOT_UNUSED) {
+      nir_def *byte = nir_iadd_imm(&b, nir_imul_imm(&b, vid, gs->gs.rec_stride),
+                                   gs->gs.rec_offsets[PANVK_GS_LAYER_SLOT]);
+      nir_variable *layer =
+         nir_variable_create(b.shader, nir_var_shader_out, glsl_int_type(), "gl_Layer");
+      layer->data.location = VARYING_SLOT_LAYER;
+      nir_store_var(&b, layer, v9_load_record(&b, gen_base, byte, 1), 0x1);
+   }
+
    for (unsigned i = 0; i < n; i++) {
       char name[16];
       snprintf(name, sizeof(name), "o%u", outs[i].loc);
       nir_variable *var = nir_variable_create(
          b.shader, nir_var_shader_out, glsl_vector_type(GLSL_TYPE_UINT, outs[i].ncomp), name);
       var->data.location = outs[i].loc;
+      if (outs[i].loc == PANVK_GS_PRIMID_SLOT)
+         var->data.interpolation = INTERP_MODE_FLAT;
       nir_def *byte = nir_iadd_imm(&b, nir_imul_imm(&b, vid, gs->gs.rec_stride),
                                    gs->gs.rec_offsets[outs[i].loc]);
       nir_store_var(&b, var, v9_load_record(&b, gen_base, byte, outs[i].ncomp),
@@ -2117,13 +2134,18 @@ panvk_nir_lower_cull_vs(nir_shader *nir, unsigned clip_count)
             if (d->deref_type != nir_deref_type_array)
                continue;
             nir_variable *var = nir_deref_instr_get_variable(d);
+            /* The combined array, or its cull part alone in CLIP_DIST1 when there are four or
+             * more clip distances. */
             if (!var || var->data.mode != nir_var_shader_out || !var->data.compact ||
-                var->data.location != VARYING_SLOT_CLIP_DIST0)
+                (var->data.location != VARYING_SLOT_CLIP_DIST0 &&
+                 var->data.location != VARYING_SLOT_CLIP_DIST1))
                continue;
 
             b.cursor = nir_before_instr(instr);
             nir_def *v = intr->src[1].ssa;
-            nir_def *index = nir_iadd_imm(&b, d->arr.index.ssa, var->data.location_frac);
+            nir_def *index = nir_iadd_imm(&b, d->arr.index.ssa,
+                                          (var->data.location - VARYING_SLOT_CLIP_DIST0) * 4 +
+                                             var->data.location_frac);
             nir_def *cull = nir_b2f32(&b, nir_flt_imm(&b, v, 0.0));
             nir_def *out = nir_bcsel(&b, nir_uge_imm(&b, index, clip_count), cull, v);
             nir_src_rewrite(&intr->src[1], out);
@@ -2172,6 +2194,97 @@ panvk_nir_lower_viewport_scissor_fs(nir_shader *nir)
    return true;
 }
 
+/*
+ * gl_Layer from a geometry or tess eval shader. The tiler cannot send a primitive to a layer: a
+ * layered render pass runs every draw once per layer (prepare_draw_layer), so the fragment shader
+ * discards what the emulation sent to another layer. The layer arrives flat in
+ * PANVK_GS_LAYER_SLOT; gl_Layer reads in the fragment shader keep the layer being drawn, which
+ * is then the same value.
+ */
+static bool
+panvk_nir_lower_layer_fs(nir_shader *nir)
+{
+   nir_variable *in =
+      nir_variable_create(nir, nir_var_shader_in, glsl_uint_type(), "panvk_gs_layer");
+   in->data.location = PANVK_GS_LAYER_SLOT;
+   in->data.interpolation = INTERP_MODE_FLAT;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_discard_if(&b, nir_ine(&b, nir_load_var(&b, in), nir_load_layer_id(&b)));
+
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
+}
+
+/* gl_PrimitiveID after a geometry or tess eval shader: the value the emulation stored to
+ * PANVK_GS_PRIMID_SLOT, not the tiler's count of the emulation's output primitives. */
+static bool
+lower_primid_fs_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_variable *in = data;
+
+   if (intr->intrinsic == nir_intrinsic_load_deref) {
+      nir_variable *var = nir_intrinsic_get_var(intr, 0);
+      if (!var || var->data.mode != nir_var_system_value ||
+          var->data.location != SYSTEM_VALUE_PRIMITIVE_ID)
+         return false;
+   } else if (intr->intrinsic != nir_intrinsic_load_primitive_id) {
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_var(b, in));
+   return true;
+}
+
+static bool
+panvk_nir_lower_primid_fs(nir_shader *nir)
+{
+   nir_variable *in =
+      nir_variable_create(nir, nir_var_shader_in, glsl_uint_type(), "panvk_gs_primid");
+   in->data.location = PANVK_GS_PRIMID_SLOT;
+   in->data.interpolation = INTERP_MODE_FLAT;
+
+   if (nir_shader_intrinsics_pass(nir, lower_primid_fs_instr, nir_metadata_control_flow, in))
+      return true;
+
+   exec_node_remove(&in->node);
+   return false;
+}
+
+/* A geometry or tess eval shader's clip and cull distances: the emulation stores them to
+ * VARYING_SLOT_CLIP_DIST0/1 as a vertex shader would (panvk_nir_lower_gs.c), and the fragment
+ * shader linked after it tests vs_clip_count/vs_cull_count of them. gl_Layer travels in
+ * PANVK_GS_LAYER_SLOT. */
+static void
+gs_builtin_outputs(const nir_shader *nir, struct panvk_shader_variant *variant)
+{
+   /* v6/v7: the fragment shader discards other layers (panvk_nir_lower_layer_fs). v10+: the
+    * rasterization variant writes gl_Layer and the tiler routes the primitive (shaderOutputLayer).
+    * v9 has neither yet. */
+   variant->gs.writes_layer =
+      PAN_ARCH != 9 && (variant->gs.outputs_written & BITFIELD64_BIT(VARYING_SLOT_LAYER));
+   if (variant->gs.writes_layer)
+      variant->gs.outputs_written |= BITFIELD64_BIT(PANVK_GS_LAYER_SLOT);
+   /* Every arch: the v9 rasterization variant carries PANVK_GS_PRIMID_SLOT like a generic slot
+    * (the tiler's primitive index would count the emulation's output primitives). */
+   variant->gs.writes_primitive_id =
+      variant->gs.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PRIMITIVE_ID);
+   if (variant->gs.writes_primitive_id)
+      variant->gs.outputs_written |= BITFIELD64_BIT(PANVK_GS_PRIMID_SLOT);
+
+   const unsigned clip = MIN2(nir->info.clip_distance_array_size, 8);
+   const unsigned cull = MIN2(nir->info.cull_distance_array_size, 8 - clip);
+
+   variant->gs.vs_clip_count = clip;
+   variant->gs.vs_cull_count = cull;
+   if (clip + cull)
+      variant->gs.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST0);
+   if (clip + cull > 4)
+      variant->gs.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_CLIP_DIST1);
+}
+
 static bool
 panvk_nir_lower_clip_cull_fs(nir_shader *nir, unsigned clip_count, unsigned cull_count)
 {
@@ -2179,13 +2292,8 @@ panvk_nir_lower_clip_cull_fs(nir_shader *nir, unsigned clip_count, unsigned cull
    if (!total)
       return false;
 
-   /* A fragment shader that reads gl_ClipDistance itself keeps its own variable. */
-   nir_foreach_shader_in_variable(var, nir) {
-      if (var->data.location == VARYING_SLOT_CLIP_DIST0 ||
-          var->data.location == VARYING_SLOT_CLIP_DIST1)
-         return false;
-   }
-
+   /* A fragment shader that reads gl_ClipDistance itself keeps its own variable, and the vec4s
+    * below read the same slots next to it: it must still discard, the clipping is ours. */
    nir_variable *in[2] = {NULL, NULL};
    for (unsigned s = 0; s < DIV_ROUND_UP(total, 4); s++) {
       in[s] = nir_variable_create(nir, nir_var_shader_in, glsl_vec4_type(),
@@ -2233,6 +2341,7 @@ panvk_compile_shader(struct panvk_device *dev,
                      const struct vk_graphics_pipeline_state *state,
                      const struct pan_varying_layout *vs_varying_layout,
                      int prev_clip_count, int prev_cull_count, bool prev_gs_viewport,
+                     bool prev_gs_layer, bool prev_gs_primid,
                      const uint32_t *noperspective_varyings,
                      const VkAllocationCallbacks *pAllocator,
                      struct vk_shader **shader_out)
@@ -2256,6 +2365,23 @@ panvk_compile_shader(struct panvk_device *dev,
    if (result != VK_SUCCESS) {
       panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
       return result;
+   }
+#endif
+
+#if PAN_ARCH < 9
+   /* A vertex shader in front of a geometry or tessellation stage may write nothing at all, and
+    * an empty shader is uploaded without a renderer state, which skips the whole draw
+    * (panvk_cmd_draw). Give it a position: the stages after it do not read it. */
+   if (info->stage == MESA_SHADER_VERTEX &&
+       (info->next_stage_mask &
+        (VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) &&
+       !nir_find_variable_with_location(info->nir, nir_var_shader_out, VARYING_SLOT_POS)) {
+      nir_variable *pos = nir_create_variable_with_location(
+         info->nir, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
+      nir_function_impl *impl = nir_shader_get_entrypoint(info->nir);
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+      nir_store_var(&b, pos, nir_imm_vec4(&b, 0.0, 0.0, 0.0, 1.0), 0xf);
+      nir_progress(true, impl, nir_metadata_control_flow);
    }
 #endif
 
@@ -2491,6 +2617,10 @@ panvk_compile_shader(struct panvk_device *dev,
       NIR_PASS(_, nir, panvk_nir_lower_clip_cull_fs, prev_clip_count, prev_cull_count);
       if (prev_gs_viewport)
          NIR_PASS(_, nir, panvk_nir_lower_viewport_scissor_fs);
+      if (prev_gs_layer)
+         NIR_PASS(_, nir, panvk_nir_lower_layer_fs);
+      if (prev_gs_primid)
+         NIR_PASS(_, nir, panvk_nir_lower_primid_fs);
 
       /* Lower input intrinsics for fragment shaders early to get the max
        * number of varying loads, as this number is required during descriptor
@@ -2614,6 +2744,7 @@ panvk_compile_shader(struct panvk_device *dev,
          variant->gs.outputs_written & BITFIELD64_BIT(VARYING_SLOT_VIEWPORT);
       if (variant->gs.writes_viewport)
          variant->gs.outputs_written |= BITFIELD64_BIT(PANVK_GS_VIEWPORT_INDEX_SLOT);
+      gs_builtin_outputs(nir, variant);
       variant->gs.output_prim = nir->info.gs.output_primitive;
 
       const int xfb_dwords = panvk_gs_xfb_table(nir->xfb_info, variant->gs.xfb_table);
@@ -2635,9 +2766,19 @@ panvk_compile_shader(struct panvk_device *dev,
 #if PAN_ARCH >= 9
       struct v9_gs_out v9_outs[32];
       uint64_t v9_written;
-      const unsigned v9_nouts = v9_collect_gs_outputs(nir, v9_outs, &v9_written);
+      unsigned v9_nouts = v9_collect_gs_outputs(nir, v9_outs, &v9_written);
       if (variant->gs.writes_viewport)
          v9_written |= BITFIELD64_BIT(PANVK_GS_VIEWPORT_INDEX_SLOT);
+      /* gl_Layer: stored to its slot by the emulation, written as gl_Layer by the
+       * rasterization variant. */
+      if (variant->gs.writes_layer)
+         v9_written |= BITFIELD64_BIT(PANVK_GS_LAYER_SLOT);
+      /* gl_PrimitiveID: stored to its slot by the emulation, read by the fragment shader
+       * (panvk_nir_lower_primid_fs), carried like a generic slot in between. */
+      if (variant->gs.writes_primitive_id && v9_nouts < ARRAY_SIZE(v9_outs)) {
+         v9_written |= BITFIELD64_BIT(PANVK_GS_PRIMID_SLOT);
+         v9_outs[v9_nouts++] = (struct v9_gs_out){.loc = PANVK_GS_PRIMID_SLOT, .ncomp = 1};
+      }
       variant->gs.rec_stride = v9_gs_record_layout(v9_written, variant->gs.rec_offsets);
 #endif
 
@@ -2655,6 +2796,8 @@ panvk_compile_shader(struct panvk_device *dev,
          .params_base = SYSVALS_PUSH_CONST_BASE +
                         offsetof(struct panvk_compute_sysvals, gs),
          .xfb = nir->xfb_info,
+         .clip_count = variant->gs.vs_clip_count,
+         .cull_count = variant->gs.vs_cull_count,
       };
 
       if (!panvk_nir_lower_gs(nir, &gs_opts)) {
@@ -2754,6 +2897,19 @@ panvk_compile_shader(struct panvk_device *dev,
       variant->gs.tess_ccw = nir->info.tess.ccw;
       variant->gs.tess_point_mode = nir->info.tess.point_mode;
 
+      /* The patch ID goes on with every vertex (PANVK_GS_PRIMID_SLOT): it is the fragment
+       * shader's gl_PrimitiveID, or a geometry shader's gl_PrimitiveIDIn. */
+      {
+         nir_variable *pid = nir_variable_create(nir, nir_var_shader_out, glsl_uint_type(),
+                                                 "panvk_tes_primid");
+         pid->data.location = VARYING_SLOT_PRIMITIVE_ID;
+         pid->data.interpolation = INTERP_MODE_FLAT;
+         nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+         nir_builder pb = nir_builder_at(nir_before_impl(impl));
+         nir_store_var(&pb, pid, nir_load_primitive_id(&pb), 1);
+         nir_progress(true, impl, nir_metadata_control_flow);
+      }
+
       NIR_PASS(_, nir, nir_lower_var_copies);
       NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_shader_in, UINT32_MAX);
       NIR_PASS(_, nir, nir_lower_io, nir_var_shader_in, glsl_type_size, 0);
@@ -2777,6 +2933,7 @@ panvk_compile_shader(struct panvk_device *dev,
          variant->gs.outputs_written & BITFIELD64_BIT(VARYING_SLOT_VIEWPORT);
       if (variant->gs.writes_viewport)
          variant->gs.outputs_written |= BITFIELD64_BIT(PANVK_GS_VIEWPORT_INDEX_SLOT);
+      gs_builtin_outputs(nir, variant);
       variant->gs.output_prim = MESA_PRIM_POINTS;
 
       const int xfb_dwords = panvk_gs_xfb_table(nir->xfb_info, variant->gs.xfb_table);
@@ -2798,9 +2955,17 @@ panvk_compile_shader(struct panvk_device *dev,
        * out as a geometry shader's. */
       struct v9_gs_out v9_outs[32];
       uint64_t v9_written;
-      const unsigned v9_nouts = v9_collect_gs_outputs(nir, v9_outs, &v9_written);
+      unsigned v9_nouts = v9_collect_gs_outputs(nir, v9_outs, &v9_written);
       if (variant->gs.writes_viewport)
          v9_written |= BITFIELD64_BIT(PANVK_GS_VIEWPORT_INDEX_SLOT);
+      if (variant->gs.writes_layer)
+         v9_written |= BITFIELD64_BIT(PANVK_GS_LAYER_SLOT);
+      /* The patch ID: a geometry shader's gl_PrimitiveIDIn, or the fragment shader's
+       * gl_PrimitiveID. */
+      if (variant->gs.writes_primitive_id && v9_nouts < ARRAY_SIZE(v9_outs)) {
+         v9_written |= BITFIELD64_BIT(PANVK_GS_PRIMID_SLOT);
+         v9_outs[v9_nouts++] = (struct v9_gs_out){.loc = PANVK_GS_PRIMID_SLOT, .ncomp = 1};
+      }
       variant->gs.rec_stride = v9_gs_record_layout(v9_written, variant->gs.rec_offsets);
 #endif
 
@@ -2814,6 +2979,9 @@ panvk_compile_shader(struct panvk_device *dev,
          .pos_stride = sizeof(uint32_t) * 4,
          .params_base = SYSVALS_PUSH_CONST_BASE + offsetof(struct panvk_compute_sysvals, gs),
          .xfb = nir->xfb_info,
+         .clip_count = variant->gs.vs_clip_count,
+         .cull_count = variant->gs.vs_cull_count,
+         .tess_eval = true,
       };
       if (!panvk_nir_lower_gs(nir, &tes_opts)) {
          panvk_shader_destroy(&dev->vk, &shader->vk, pAllocator);
@@ -2934,19 +3102,25 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
        * find a varying layout we can use instead of making up our own.
        */
       const struct pan_varying_layout *vs_varying_layout = NULL;
-      /* Clip/cull distances the stage before the FS writes; -1 when it is not known here. A
-       * geometry shader passes none on (the emulation does not carry them yet). */
+      /* Clip/cull distances the stage before the FS writes; -1 when it is not known here. */
       int prev_clip_count = -1, prev_cull_count = -1;
-      bool prev_gs_viewport = false;
+      bool prev_gs_viewport = false, prev_gs_layer = false, prev_gs_primid = false;
       if (infos[i].stage == MESA_SHADER_FRAGMENT && i > 0 &&
           infos[i - 1].next_stage_mask == VK_SHADER_STAGE_FRAGMENT_BIT) {
          struct panvk_shader *prev_shader =
             container_of(shaders_out[i - 1], struct panvk_shader, vk);
 
-         if (infos[i - 1].stage == MESA_SHADER_GEOMETRY ||
-             infos[i - 1].stage == MESA_SHADER_TESS_EVAL) {
-            prev_clip_count = prev_cull_count = 0;
-            prev_gs_viewport = panvk_shader_only_variant(prev_shader)->gs.writes_viewport;
+         const bool prev_emulated = infos[i - 1].stage == MESA_SHADER_GEOMETRY ||
+                                    infos[i - 1].stage == MESA_SHADER_TESS_EVAL;
+         if (prev_emulated) {
+            const struct panvk_shader_variant *gs = panvk_shader_only_variant(prev_shader);
+            prev_gs_viewport = gs->gs.writes_viewport;
+            /* v6/v7 store the distances and the layer from the emulation (gs_builtin_outputs);
+             * the v9 rasterization variant does not carry them yet. */
+            prev_clip_count = PAN_ARCH < 9 ? gs->gs.vs_clip_count : 0;
+            prev_cull_count = PAN_ARCH < 9 ? gs->gs.vs_cull_count : 0;
+            prev_gs_layer = PAN_ARCH < 9 && gs->gs.writes_layer;
+            prev_gs_primid = gs->gs.writes_primitive_id;
          }
 
          /* The last geometry stage before the FS will always have a HW vertex
@@ -2965,7 +3139,8 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
 
       result = panvk_compile_shader(dev, &infos[i], state, vs_varying_layout,
                                     prev_clip_count, prev_cull_count, prev_gs_viewport,
-                                    noperspective_varyings_ptr, pAllocator,
+                                    prev_gs_layer, prev_gs_primid, noperspective_varyings_ptr,
+                                    pAllocator,
                                     &shaders_out[i]);
 
       if (result != VK_SUCCESS)
@@ -3619,7 +3794,8 @@ static inline bool
 varying_is_generic(gl_varying_slot loc)
 {
    return loc >= VARYING_SLOT_VAR0 || loc == VARYING_SLOT_CLIP_DIST0 ||
-          loc == VARYING_SLOT_CLIP_DIST1 || loc == PANVK_GS_VIEWPORT_INDEX_SLOT;
+          loc == VARYING_SLOT_CLIP_DIST1 || loc == PANVK_GS_VIEWPORT_INDEX_SLOT ||
+          loc == PANVK_GS_LAYER_SLOT || loc == PANVK_GS_PRIMID_SLOT;
 }
 
 static VkResult
@@ -3735,12 +3911,15 @@ panvk_per_arch(link_shaders)(struct panvk_pool *desc_pool,
    buf_strides[PANVK_VARY_BUF_GENERAL] = vs_layout->generic_size_B;
 
    /* A geometry shader stands between the two: it may read any generic slot the vertex shader
-    * writes, so all of them are kept, and the fragment shader is linked against the emulation's
-    * own output buffer below instead. */
+    * writes (gl_in[].gl_ClipDistance included), so all of them are kept, and the fragment shader
+    * is linked against the emulation's own output buffer below instead. */
    if (gs) {
       for (uint32_t i = 0; i < vs_layout->count; i++) {
          const struct pan_varying_slot *vs_slot = pan_varying_layout_slot_at(vs_layout, i);
-         if (!vs_slot || vs_slot->location < VARYING_SLOT_VAR0)
+         if (!vs_slot || !varying_is_generic(vs_slot->location) ||
+             vs_slot->location == PANVK_GS_VIEWPORT_INDEX_SLOT ||
+             vs_slot->location == PANVK_GS_LAYER_SLOT ||
+             vs_slot->location == PANVK_GS_PRIMID_SLOT)
             continue;
          buf_offsets[vs_slot->location] = vs_slot->offset;
          buf_sizes[vs_slot->location] = nir_alu_type_get_type_size(vs_slot->alu_type);
@@ -3996,7 +4175,7 @@ VkResult panvk_per_arch(create_shader)(
    panvk_preprocess_nir(dev->vk.physical, nir, &rs);
 
    struct vk_shader *vk_shader;
-   VkResult result = panvk_compile_shader(dev, &info, NULL, NULL, -1, -1, false, NULL, NULL,
+   VkResult result = panvk_compile_shader(dev, &info, NULL, NULL, -1, -1, false, false, false, NULL, NULL,
                                           &vk_shader);
    if (result != VK_SUCCESS)
       return result;

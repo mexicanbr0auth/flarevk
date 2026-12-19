@@ -271,6 +271,13 @@ bi_optimizer_clamp(unsigned arch, bi_instr *I, bi_instr *use)
    if (!bi_takes_clamp(I))
       return false;
 
+   /* The clamp must read I's result as written: a swizzled or widened source
+    * (fsat(v.yx), fsat(v.xx), an f16 half read by an f32 clamp) or a source
+    * modifier is not the same value, and folding would clamp the wrong bits.
+    * Same fix as kraid 5d2cd291957. */
+   if (use->src[0].swizzle != BI_SWIZZLE_H01 || use->src[0].abs || use->src[0].neg)
+      return false;
+
    /* swizzle != H01 converts in valhall, check if it's available */
    if (use->dest[0].swizzle != BI_SWIZZLE_H01 &&
        !bi_takes_f2f16_dest(arch, I, use->round))

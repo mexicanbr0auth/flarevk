@@ -791,6 +791,10 @@ panlib_draw_batch_patch(global struct libpan_draw_batch *batch)
    }
 }
 
+
+#endif
+
+#if PAN_ARCH >= 6
 /* Geometry shader + primitive restart. Which vertices input primitive p takes depends on every
  * restart index before it, so one thread walks the index buffer, splits it into segments at the
  * restart value, and writes each segment's primitives out as a list of 32-bit indices in the
@@ -872,7 +876,6 @@ panlib_gs_restart_unroll(global VkDrawIndexedIndirectCommand *cmd, global uint8_
    out_cmd->vertexOffset = cmd->vertexOffset;
    out_cmd->firstInstance = cmd->firstInstance;
 }
-
 #endif
 
 #if PAN_ARCH >= 6

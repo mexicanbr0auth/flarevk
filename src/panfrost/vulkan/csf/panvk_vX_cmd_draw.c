@@ -279,6 +279,22 @@ prepare_vi(struct panvk_cmd_buffer *cmdbuf)
    }
 }
 
+#if PAN_ARCH >= 9
+/* The attributes emit_vs_attrib gives a vertex frequency for a vertex shader run as compute. */
+static uint32_t
+vs_inst_attribs(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct vk_vertex_input_state *vi = cmdbuf->vk.dynamic_graphics_state.vi;
+   uint32_t mask = 0;
+   u_foreach_bit(i, vi->attributes_valid) {
+      const struct vk_vertex_binding_state *binding = &vi->bindings[vi->attributes[i].binding];
+      if (binding->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE && binding->divisor <= 1)
+         mask |= BITFIELD_BIT(i);
+   }
+   return mask;
+}
+#endif
+
 static void
 emit_vs_attrib(struct panvk_cmd_buffer *cmdbuf,
                uint32_t attrib_idx, uint32_t vb_desc_offset,
@@ -295,6 +311,23 @@ emit_vs_attrib(struct panvk_cmd_buffer *cmdbuf,
    bool per_instance = buf_info->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE;
    enum pipe_format f = vk_format_to_pipe_format(attrib_info->format);
    unsigned buf_idx = vb_desc_offset + attrib_info->binding;
+
+#if PAN_ARCH >= 9
+   /* The vertex shader of a geometry or tess draw runs as compute and indexes these by the
+    * instance itself (gs_io.inst_attribs). */
+   if (per_instance && buf_info->divisor <= 1 && get_vs(cmdbuf)->gs.vs_for_gs) {
+      pan_pack(desc, ATTRIBUTE, cfg) {
+         cfg.offset = attrib_info->offset + cmdbuf->state.gfx.vi.base_instance * stride;
+         cfg.format = GENX(pan_format_from_pipe_format)(f)->hw;
+         cfg.table = 0;
+         cfg.buffer_index = buf_idx;
+         cfg.stride = buf_info->divisor ? stride : 0;
+         cfg.attribute_type = MALI_ATTRIBUTE_TYPE_1D;
+         cfg.frequency = MALI_ATTRIBUTE_FREQUENCY_VERTEX;
+      }
+      return;
+   }
+#endif
 
    pan_pack(desc, ATTRIBUTE, cfg) {
       cfg.offset = attrib_info->offset;
@@ -1887,7 +1920,7 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
    fbd_info.store = &render->fb.store;
 
    /* Wait for IR info push to complete */
-   cs_wait_slot(b, SB_ID(LS));
+   cs_wait_ls(b);
 
    if (copy_fbds) {
       struct cs_index cur_tiler = cs_reg64(b, PANVK_CS_REG_TILER_DESC_PTR);
@@ -3518,6 +3551,12 @@ vt_run_compute(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_varian
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    struct pan_compute_dim dim = {count_x, count_y, 1};
 
+   /* A shader that compiled to nothing (an empty vertex shader in front of a geometry or tess
+    * stage) has no code and no SPD: it writes no records, so there is nothing to run, and a
+    * RUN_COMPUTE with a NULL SPD faults the queue, after which the draw never reaches the tiler. */
+   if (!spd || !shader->bin_size)
+      return;
+
    uint64_t tsd = panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, shader, &dim, false);
    if (!tsd)
       return;
@@ -3803,12 +3842,67 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
        !panvk_priv_mem_check_alloc(rast->code_mem))
       return;
 
-   const bool indexed = draw->index.index_size != 0;
-   const bool indirect = draw->indirect.buffer_dev_addr != 0;
    const uint32_t vpp = MAX2(gs->gs.input_verts_per_prim, 1);
    const uint32_t max_vertices = PANVK_GS_INDIRECT_MAX_PRIMS * vpp + vpp;
+   const uint32_t index_records =
+      draw->index.index_size ? gs_index_records(cmdbuf, draw) : 0;
+
+   /* Primitive restart splits strips and fans at index values only the GPU can see, and the
+    * emulation would read a restart index as a vertex record far past the ones the vertex
+    * shader wrote. panlib_gs_restart_unroll writes the primitives out as a list of 32-bit
+    * indices first (as the JM emit_gs_job does), and the draw goes on as an indexed indirect
+    * draw of that list: [0, 20) the command in, [32, 52) the one out, [64, ...) the list. */
+   const bool restart = draw->index.index_size && draw->index.restart_enable &&
+                        gs_topology(draw->prim) != PANVK_GS_TOPO_LIST;
+   const bool direct_restart = restart && !draw->indirect.buffer_dev_addr;
+   const uint32_t unroll_cap =
+      direct_restart ? gs_prims_per_instance(draw, gs) : PANVK_GS_INDIRECT_MAX_PRIMS;
+   struct panvk_draw_info unrolled;
+   struct pan_ptr unroll = {0};
+   uint64_t unroll_in_cmd = 0, unroll_ib = 0;
+   uint32_t unroll_isz = 0, unroll_topo = 0, direct_inst = 0;
+   if (restart) {
+      if (!unroll_cap)
+         return;
+      unroll = panvk_cmd_alloc_dev_mem(cmdbuf, desc, unroll_cap * vpp * 4 + 64, 16);
+      if (!unroll.gpu)
+         return;
+      unroll_in_cmd = draw->indirect.buffer_dev_addr;
+      if (direct_restart) {
+         const VkDrawIndexedIndirectCommand c = {
+            .indexCount = draw->vertex.count,
+            .instanceCount = draw->instance.count,
+            .firstIndex = draw->index.offset,
+            .vertexOffset = draw->vertex.base,
+            .firstInstance = draw->instance.base,
+         };
+         memcpy(unroll.cpu, &c, sizeof(c));
+         unroll_in_cmd = unroll.gpu;
+         direct_inst = draw->instance.count;
+      }
+      unroll_ib = draw->index.buffer_dev_addr;
+      unroll_isz = draw->index.index_size;
+      unroll_topo = gs_topology(draw->prim);
+
+      unrolled = *draw;
+      unrolled.index.buffer_dev_addr = unroll.gpu + 64;
+      unrolled.index.buffer_size = unroll_cap * vpp * 4;
+      unrolled.index.index_size = 4;
+      unrolled.index.offset = 0;
+      unrolled.index.restart_enable = false;
+      unrolled.indirect.buffer_dev_addr = unroll.gpu + 32;
+      unrolled.prim = draw->prim == MESA_PRIM_LINE_STRIP ? MESA_PRIM_LINES
+                      : draw->prim == MESA_PRIM_LINE_STRIP_ADJACENCY ? MESA_PRIM_LINES_ADJACENCY
+                      : draw->prim == MESA_PRIM_TRIANGLE_STRIP_ADJACENCY
+                         ? MESA_PRIM_TRIANGLES_ADJACENCY
+                         : MESA_PRIM_TRIANGLES;
+      draw = &unrolled;
+   }
+
+   const bool indexed = draw->index.index_size != 0;
+   const bool indirect = draw->indirect.buffer_dev_addr != 0;
    uint32_t inst = draw->instance.count;
-   uint32_t recs = indexed ? gs_index_records(cmdbuf, draw) : draw->vertex.count;
+   uint32_t recs = indexed ? index_records : draw->vertex.count;
    uint32_t prims_per_instance = gs_prims_per_instance(draw, gs);
    uint32_t in_prims = prims_per_instance * inst;
    if (indirect) {
@@ -3818,6 +3912,12 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
       inst = MAX2(1, 2 * PANVK_GS_INDIRECT_MAX_PRIMS * vpp / recs);
       prims_per_instance = 0;
       in_prims = PANVK_GS_INDIRECT_MAX_PRIMS;
+      /* A direct draw with restart: every instance it has, and at most the primitives it
+       * would have without restart. */
+      if (direct_restart) {
+         inst = MAX2(direct_inst, 1);
+         in_prims = unroll_cap * inst;
+      }
    }
    if (!in_prims || !recs)
       return;
@@ -3885,6 +3985,7 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
    cmdbuf->state.gfx.sysvals.gs_io.pos = in_pos.gpu;
    cmdbuf->state.gfx.sysvals.gs_io.general = in_gen.gpu;
    cmdbuf->state.gfx.sysvals.gs_io.instance_stride = recs;
+   cmdbuf->state.gfx.sysvals.gs_io.inst_attribs = vs_inst_attribs(cmdbuf);
    if (prepare_descs(cmdbuf, draw) != VK_SUCCESS)
       return;
    if (indirect) {
@@ -3906,7 +4007,7 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
          .fau = vs_pu.gpu,
          .draw = index,
          .indexed = indexed,
-         .index_records = indexed ? gs_index_records(cmdbuf, draw) : 0,
+         .index_records = indexed ? index_records : 0,
          .max_vertices = max_vertices,
          .records = recs * inst,
          .first_vertex_off =
@@ -4009,6 +4110,21 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
 
    vt_save_regs(b, saved.gpu, false);
+   if (restart) {
+      struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+      precomp_ctx.on_vt = true;
+      const struct panlib_gs_restart_unroll_args args = {
+         .cmd = unroll_in_cmd,
+         .ib = unroll_ib,
+         .out = unroll.gpu + 64,
+         .out_cmd = unroll.gpu + 32,
+         .index_size = unroll_isz,
+         .topology = unroll_topo,
+         .vpp = vpp,
+         .max_prims = unroll_cap,
+      };
+      panlib_gs_restart_unroll_struct(&precomp_ctx, panlib_1d(1), PANLIB_BARRIER_NONE, args);
+   }
    if (indirect) {
       struct panvk_precomp_ctx precomp_ctx = panvk_per_arch(precomp_cs)(cmdbuf);
       precomp_ctx.on_vt = true;
@@ -4304,6 +4420,7 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw, u
    cmdbuf->state.gfx.sysvals.gs_io.pos = in_pos.gpu;
    cmdbuf->state.gfx.sysvals.gs_io.general = in_gen.gpu;
    cmdbuf->state.gfx.sysvals.gs_io.instance_stride = recs;
+   cmdbuf->state.gfx.sysvals.gs_io.inst_attribs = vs_inst_attribs(cmdbuf);
    if (prepare_descs(cmdbuf, draw) != VK_SUCCESS)
       return;
    if (indirect) {
@@ -4559,8 +4676,10 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
       get_vs(cmdbuf);
    VkResult result;
 
-   /* If there's no vertex shader, we can skip the draw. */
-   if (!panvk_priv_mem_check_alloc(vs->spd))
+   /* If there's no vertex shader, we can skip the draw. An empty one compiles to nothing, but
+    * a tess or geometry stage after it still draws (vt_run_compute skips the empty pass). */
+   if (!panvk_priv_mem_check_alloc(vs->spd) && !cmdbuf->state.gfx.tess.tes &&
+       !cmdbuf->state.gfx.gs.app_shader)
       return;
 
    if (!draw.indirect.buffer_dev_addr)
@@ -5707,7 +5826,7 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
    if (PANVK_DEBUG(IMPLICIT_OTHERS_INV)) {
       cs_flush_caches(b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
                       MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, length_reg,
-                      cs_defer(0x0, SB_ID(IMM_FLUSH)));
+                      cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
       cs_wait_slot(b, SB_ID(IMM_FLUSH));
    }
 

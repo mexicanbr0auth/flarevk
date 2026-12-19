@@ -13,6 +13,7 @@
 #include "panvk_entrypoints.h"
 
 #include "pan_props.h"
+#include "kmod/kbase_kmod.h"
 
 #include "util/u_atomic.h"
 #include "vk_debug_utils.h"
@@ -116,6 +117,21 @@ panvk_AllocateMemory(VkDevice _device,
          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
 
       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
+
+      /* On kbase, memory the application may map at an address of its choice has to be
+       * allocated as such. Only for devices that enabled the feature: this memory is a
+       * dma-buf, one file descriptor each. */
+      if (device->vk.enabled_features.memoryMapPlaced && !can_be_exported &&
+          (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+          (device->kmod.dev->props.supported_bo_flags &
+           PAN_KMOD_BO_FLAG_KBASE_PLACEABLE))
+         bo_flags |= PAN_KMOD_BO_FLAG_KBASE_PLACEABLE;
+
+      /* The same kind of BO is the only one kbase can export: the dma-buf is the export. */
+      if (can_be_exported && (device->kmod.dev->props.supported_bo_flags &
+                              PAN_KMOD_BO_FLAG_KBASE_PLACEABLE))
+         bo_flags |= PAN_KMOD_BO_FLAG_KBASE_PLACEABLE;
+
       mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
                                   can_be_exported ? NULL : device->kmod.vm,
                                   pAllocateInfo->allocationSize, bo_flags);
@@ -215,7 +231,7 @@ panvk_AllocateMemory(VkDevice _device,
 
    panvk_memory_emit_report(device, mem, pAllocateInfo, VK_SUCCESS);
 
-   p_atomic_add(&physical_device->memory.heap_used,
+   p_atomic_add(&physical_device->memory.budget->heap_used,
                 (uint64_t)pan_kmod_bo_size(mem->bo));
 
    *pMem = panvk_device_memory_to_handle(mem);
@@ -253,7 +269,7 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    struct panvk_physical_device *physical_device =
       to_panvk_physical_device(device->vk.physical);
 
-   p_atomic_add(&physical_device->memory.heap_used,
+   p_atomic_add(&physical_device->memory.budget->heap_used,
                 -((int64_t)pan_kmod_bo_size(mem->bo)));
 
    if (device->debug.decode_ctx) {

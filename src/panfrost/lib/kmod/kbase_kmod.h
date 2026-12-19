@@ -155,6 +155,13 @@ struct pan_kmod_kbase_csf_group;
  * else: kbase maps CSF_EVENT memory GPU-uncached here, and the tiler does not work out of it. */
 #define PAN_KMOD_BO_FLAG_KBASE_SYNC (1u << 31)
 
+/* kbase-only BO flag: memory the caller may map at an address of its choice (MAP_FIXED, for
+ * VK_EXT_map_memory_placed). kbase picks the address of every mapping of its own fd and refuses
+ * a fixed one, so such a BO is a dma-buf from the system heap (or ION), imported into the
+ * context, and CPU mappings are mappings of the dma-buf. Set in props.supported_bo_flags when
+ * the device can do it; the allocation falls back to an ordinary BO when the heap refuses. */
+#define PAN_KMOD_BO_FLAG_KBASE_PLACEABLE (1u << 30)
+
 struct pan_kmod_kbase_csf_group *
 pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
                                 uint64_t compute_mask, uint64_t fragment_mask,

@@ -1,5 +1,6 @@
 /*
  * Copyright © 2021 Collabora Ltd.
+ * Copyright © 2026 Arm Ltd.
  * SPDX-License-Identifier: MIT
  */
 
@@ -23,11 +24,29 @@
 #include "wsi_common.h"
 
 #include "lib/kmod/pan_kmod.h"
+#include "util/detect_os.h"
+
+/* Image array layers. The hardware takes 65536, but on Android the vendor driver reports 2048
+ * and CTS allocates AHardwareBuffers with maxImageArrayLayers layers: MediaTek's gralloc grants
+ * a 64x64x65536 one (1 GB), and lmkd killed the run. 2048 is what D3D11 needs. */
+#if DETECT_OS_ANDROID
+#define PANVK_MAX_ARRAY_LAYERS 2048
+#else
+#define PANVK_MAX_ARRAY_LAYERS (1 << 16)
+#endif
 
 struct pan_model;
 struct pan_blendable_format;
 struct pan_format;
 struct panvk_instance;
+
+struct panvk_heap_budget {
+   uint32_t ref_count;
+   struct list_head link;
+   dev_t rdev;
+
+   alignas(8) uint64_t heap_used;
+};
 
 struct panvk_physical_device {
    struct vk_physical_device vk;
@@ -69,7 +88,8 @@ struct panvk_physical_device {
       uint32_t type_count;
 
       uint64_t max_supported_va;
-      alignas(8) uint64_t heap_used;
+
+      struct panvk_heap_budget *budget;
    } memory;
 
    struct vk_sync_type drm_syncobj_type;

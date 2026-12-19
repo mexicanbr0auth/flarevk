@@ -97,6 +97,32 @@ panvk_per_arch(cmd_flush_pending_tilers)(struct panvk_cmd_buffer *cmdbuf, unsign
 }
 #endif
 
+/* kbase: the device's stack s, at least size bytes (see panvk_device.tls_stack). */
+static uint64_t
+kbase_stack(struct panvk_cmd_buffer *cmdbuf, struct panvk_device *dev, unsigned s,
+            unsigned size)
+{
+   simple_mtx_lock(&dev->tls_stack.lock);
+   struct panvk_priv_bo *bo = dev->tls_stack.bo[s];
+   if (!bo || bo->bo->size < size) {
+      struct panvk_priv_bo *grown = NULL;
+      VkResult result = panvk_priv_bo_create(
+         dev, size, panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
+         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &grown);
+      if (result == VK_SUCCESS) {
+         if (bo)
+            list_addtail(&bo->node, &dev->tls_stack.retired);
+         dev->tls_stack.bo[s] = bo = grown;
+      } else {
+         vk_command_buffer_set_error(&cmdbuf->vk, result);
+         bo = NULL;
+      }
+   }
+   const uint64_t ptr = bo ? bo->addr.dev : 0;
+   simple_mtx_unlock(&dev->tls_stack.lock);
+   return ptr;
+}
+
 void
 panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
 {
@@ -157,22 +183,19 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
       /* A stack per batch is a stack per vkCmdDispatch, and the stack is sized for every thread
        * slot of every core ID: 768 x 23 on the Exynos 9820's G76, so 16 KB per thread made a
        * 289 MB stack per dispatch and a few dozen dispatches ran the phone out of memory. On
-       * kbase the batches share one per tiler heap, since only batches on different heaps run
-       * at once. A batch with no heap yet, or a stack too large to have twice, takes the first
-       * and runs alone. The DRM path can overlap one batch's fragment job with the next
-       * batch's vertex jobs, so it keeps a stack each. */
+       * kbase the batches share the device's stack for their tiler heap, since only batches on
+       * different heaps run at once. A batch with no heap yet, or a stack too large to have
+       * twice, takes the first and runs alone. A stack per command buffer was not enough:
+       * llama.cpp records a command buffer every few dispatches, and 34 of them in flight held
+       * 34 stacks of 34.5 MB, until the kernel killed system_server. The DRM path can overlap
+       * one batch's fragment job with the next batch's vertex jobs, so it keeps a stack each. */
       if (pan_kmod_dev_is_kbase(phys_dev->kmod.dev)) {
          const bool own =
             batch->tiler.heap_desc.gpu && size <= PANVK_KBASE_SHARED_STACK_MAX;
          const unsigned s = own ? batch->tiler_heap : 0;
          if (!own)
             batch->order |= PANVK_BATCH_WAIT_FRAG | PANVK_BATCH_HOLD_FRAG;
-         if (size > cmdbuf->tls_stack[s].size) {
-            cmdbuf->tls_stack[s].ptr =
-               panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
-            cmdbuf->tls_stack[s].size = cmdbuf->tls_stack[s].ptr ? size : 0;
-         }
-         batch->tlsinfo.tls.ptr = cmdbuf->tls_stack[s].ptr;
+         batch->tlsinfo.tls.ptr = kbase_stack(cmdbuf, dev, s, size);
       } else {
          batch->tlsinfo.tls.ptr =
             panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
@@ -337,15 +360,9 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
 
    const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
    uint32_t layer_count = cmdbuf->state.gfx.render.layer_count;
-#if PAN_ARCH >= 9
-   unsigned num_tds = DIV_ROUND_UP(layer_count, 8);
-#else
-   unsigned num_tds = layer_count;
-#endif
-
    batch->tiler.heap_desc = panvk_cmd_alloc_desc(cmdbuf, TILER_HEAP);
-   batch->tiler.ctx_descs =
-      panvk_cmd_alloc_desc_array(cmdbuf, num_tds, TILER_CONTEXT);
+   batch->tiler.ctx_descs = panvk_cmd_alloc_desc_array(
+      cmdbuf, panvk_jm_tiler_ctx_count(layer_count), TILER_CONTEXT);
    if (!batch->tiler.heap_desc.gpu || !batch->tiler.ctx_descs.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -388,33 +405,22 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
    memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
           sizeof(batch->tiler.heap_templ));
 
-   struct mali_tiler_context_packed *ctxs = batch->tiler.ctx_descs.cpu;
-
+   STATIC_ASSERT(!(pan_size(TILER_CONTEXT) & (pan_alignment(TILER_CONTEXT) - 1)));
    assert(layer_count > 0);
-   for (uint32_t i = 0; i < num_tds; i++) {
-      STATIC_ASSERT(
-         !(pan_size(TILER_CONTEXT) & (pan_alignment(TILER_CONTEXT) - 1)));
-
-      memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
-#if PAN_ARCH >= 9
-      uint32_t td_base = i * 8;
-      uint32_t layers_in_td = MIN2(layer_count - td_base, 8);
-      int32_t layer_offset = -(int32_t)td_base;
-      ctxs[i].opaque[4] = util_bitpack_uint(layers_in_td - 1, 0, 7) |
-                          util_bitpack_sint(layer_offset, 8, 16);
-#endif
-   }
+   panvk_jm_fill_tiler_ctxs(batch, layer_count);
 
 out_set_layer_ctx:
-   if (PAN_ARCH >= 9) {
-      uint32_t td_idx = layer_idx / 8;
+#if PAN_ARCH >= 9
+   {
+      const uint32_t ctx_idx = layer_idx / PANVK_JM_LAYERS_PER_TILER_CTX;
       batch->tiler.ctx.valhall.desc =
-         batch->tiler.ctx_descs.gpu + (td_idx * pan_size(TILER_CONTEXT));
-      batch->tiler.ctx.valhall.layer_offset = td_idx * 8;
-   } else {
-      batch->tiler.ctx.bifrost.desc =
-         batch->tiler.ctx_descs.gpu + (pan_size(TILER_CONTEXT) * layer_idx);
+         batch->tiler.ctx_descs.gpu + pan_size(TILER_CONTEXT) * ctx_idx;
+      batch->tiler.ctx.valhall.layer_offset = ctx_idx * PANVK_JM_LAYERS_PER_TILER_CTX;
    }
+#else
+   batch->tiler.ctx.bifrost.desc =
+      batch->tiler.ctx_descs.gpu + pan_size(TILER_CONTEXT) * layer_idx;
+#endif
 
    return VK_SUCCESS;
 }
@@ -616,7 +622,6 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    panvk_pool_reset(&cmdbuf->varying_pool);
    panvk_cmd_buffer_obj_list_reset(cmdbuf, push_sets);
 
-   memset(&cmdbuf->tls_stack, 0, sizeof(cmdbuf->tls_stack));
    cmdbuf->pending_frag_wait = false;
    cmdbuf->next_tiler_heap = 0;
    memset(&cmdbuf->state, 0, sizeof(cmdbuf->state));
