@@ -772,8 +772,12 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
                    &var_pool_props);
 
    struct panvk_pool_properties emu_pool_props = {
-      .create_flags =
-         panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_NO_MMAP),
+      /* ALLOC_ON_FAULT: the scratch is worst-case sized (level 64) but a
+       * real draw touches a fraction of it; backing pages materialize on
+       * GPU fault instead of being cleared at record time, which was
+       * ~750 us/draw of CPU for a single-patch tessellated draw. */
+      .create_flags = panvk_device_adjust_bo_flags(
+         device, PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT),
       .slab_size = 4 * 1024 * 1024,
       .label = "Emulation scratch pool",
       .prealloc = false,
