@@ -11,6 +11,9 @@
  */
 
 #include <sys/stat.h>
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+#include <sys/system_properties.h>
+#endif
 
 #include "util/build_id.h"
 #include "panvk_drirc.h"
@@ -66,6 +69,16 @@ panvk_debug_init_once(void)
 {
    panvk_debug =
       parse_debug_string(os_get_option("PANVK_DEBUG"), panvk_debug_options);
+#ifdef PANVK_ANDROID_WSI
+   /* Apps launched by Android have no environment to set PANVK_DEBUG in;
+    * allow the same flags via system property for on-device debugging
+    * (setprop debug.panvk.debug noafbc,linear). */
+   if (!panvk_debug) {
+      char prop[128] = {0};
+      if (__system_property_get("debug.panvk.debug", prop) > 0)
+         panvk_debug = parse_debug_string(prop, panvk_debug_options);
+   }
+#endif
 }
 
 static void

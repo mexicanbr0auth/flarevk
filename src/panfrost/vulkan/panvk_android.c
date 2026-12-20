@@ -435,7 +435,11 @@ panvk_android_needs_cpu_read_scanout(VkDevice device)
    static int kirin = -1;
    if (kirin < 0) {
       char hw[PROP_VALUE_MAX] = {0};
-      kirin = __system_property_get("ro.hardware", hw) > 0 && strncmp(hw, "kirin", 5) == 0;
+      /* MediaTek (mt6789, Galaxy A07) shows the same symptom: swapchain
+       * buffers come back AFBC despite NO_AFBC + composer and the world
+       * renders smeared while HUD stays sharp. CPU read forces linear. */
+      kirin = __system_property_get("ro.hardware", hw) > 0 &&
+              (strncmp(hw, "kirin", 5) == 0 || strncmp(hw, "mt", 2) == 0);
    }
    return kirin && panvk_android_is_kbase(device);
 }
