@@ -2515,7 +2515,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
                      MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
 
    if (fs) {
-      out->rt_written = color_attachment_written_mask(fs, &dyns->cal);
+      out->rt_written =
+         color_attachment_written_mask(fs, &dyns->cal, &dyns->cb);
       out->rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
       shader_modifies_coverage = fs->info.fs.writes_coverage ||
                                  fs->info.fs.can_discard || alpha_to_coverage;

@@ -678,10 +678,18 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
                                          const struct panvk_draw_info *info,
                                          const struct panvk_shader_variant *fs);
 
+/* Color attachments this draw actually stores to: the shader writes the
+ * location AND color writes are enabled for the attachment (EXT_color_write_enable
+ * and a non-zero colorWriteMask, mirroring blend descriptor emission).
+ * An attachment the shader writes but whose writes are masked off must not
+ * be in render_target_mask/write_mask: its blend descriptor is OFF, so the
+ * tile buffer would be stored back black instead of preserving the previous
+ * contents (MRT partial-write, e.g. a GBuffer pass masking one target). */
 static inline uint32_t
 color_attachment_written_mask(
    const struct panvk_shader_variant *fs,
-   const struct vk_color_attachment_location_state *cal)
+   const struct vk_color_attachment_location_state *cal,
+   const struct vk_color_blend_state *cb)
 {
    uint32_t written_by_shader =
       (fs->info.outputs_written >> FRAG_RESULT_DATA0) & BITFIELD_MASK(8);
@@ -689,6 +697,10 @@ color_attachment_written_mask(
 
    for (uint32_t i = 0; i < MAX_RTS; i++) {
       if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
+         continue;
+
+      if (!(cb->color_write_enables & BITFIELD_BIT(i)) ||
+          !cb->attachments[i].write_mask)
          continue;
 
       uint32_t shader_rt = cal->color_map[i];

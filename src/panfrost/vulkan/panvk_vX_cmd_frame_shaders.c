@@ -733,9 +733,9 @@ cmd_emit_dcd(struct panvk_cmd_buffer *cmdbuf,
       if (preload_color) {
          cfg.blend = bds.gpu;
          cfg.blend_count = bd_count;
-         cfg.flags_1.render_target_mask =
-            cmdbuf->state.gfx.render.bound_attachments &
-            MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
+         /* Only targets the frame shader writes: including the rest
+          * stores their (OFF blend) tile buffer back black. */
+         cfg.flags_1.render_target_mask = rt_written;
       } else {
          cfg.blend_count = 0;
       }
