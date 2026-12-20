@@ -37,7 +37,7 @@ panvk_bo_pool_give(struct panvk_bo_pool *bo_pool, struct list_head *bos)
       const uint64_t size = pan_kmod_bo_size(bo->bo);
 
       list_del(&bo->node);
-      if (size > PANVK_BO_POOL_MAX_BO_SIZE ||
+      if (size > bo_pool->max_bo_size ||
           bo_pool->retained + size > bo_pool->max_retained) {
          panvk_priv_bo_unref(bo);
       } else {

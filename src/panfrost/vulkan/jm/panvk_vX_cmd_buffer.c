@@ -778,7 +778,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
        * ~750 us/draw of CPU for a single-patch tessellated draw. */
       .create_flags = panvk_device_adjust_bo_flags(
          device, PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT),
-      .slab_size = 4 * 1024 * 1024,
+      .slab_size = 16 * 1024 * 1024,
       .label = "Emulation scratch pool",
       .prealloc = false,
       .owns_bos = true,

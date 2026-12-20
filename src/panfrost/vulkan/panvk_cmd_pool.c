@@ -46,6 +46,7 @@ panvk_CreateCommandPool(VkDevice _device,
    panvk_bo_pool_init(&pool->tls_big_bo_pool);
    panvk_bo_pool_init(&pool->emu_bo_pool);
    pool->emu_bo_pool.max_retained = 128ull << 20;
+   pool->emu_bo_pool.max_bo_size = 16ull << 20;
    panvk_bo_pool_init(&pool->emu_big_bo_pool);
    list_inithead(&pool->push_sets);
    *pCmdPool = panvk_cmd_pool_to_handle(pool);

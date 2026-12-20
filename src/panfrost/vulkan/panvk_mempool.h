@@ -30,6 +30,8 @@ struct panvk_bo_pool {
     * slab whose pages already materialized avoids faulting them again
     * every frame). */
    uint64_t max_retained;
+   /* Largest single BO worth retaining, PANVK_BO_POOL_MAX_BO_SIZE unless raised. */
+   uint64_t max_bo_size;
 };
 
 static inline void
@@ -38,6 +40,7 @@ panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
    list_inithead(&bo_pool->free_bos);
    bo_pool->retained = 0;
    bo_pool->max_retained = PANVK_BO_POOL_MAX_RETAINED;
+   bo_pool->max_bo_size = PANVK_BO_POOL_MAX_BO_SIZE;
 }
 
 void panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool);
