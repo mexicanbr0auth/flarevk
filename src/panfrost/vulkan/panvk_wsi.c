@@ -11,6 +11,8 @@
 
 #include "panvk_wsi.h"
 
+#include "panvk_entrypoints.h"
+
 #include "kmod/kbase_kmod.h"
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
