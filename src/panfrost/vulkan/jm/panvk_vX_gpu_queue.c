@@ -627,6 +627,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
          /* FIXME: should be done at the batch level */
          unsigned nr_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
                            panvk_pool_num_bos(&cmdbuf->varying_pool) +
+                           panvk_pool_num_bos(&cmdbuf->emu_pool) +
                            panvk_pool_num_bos(&cmdbuf->tls_pool) +
                            batch->fb.bo_count + (batch->blit.src ? 1 : 0) +
                            (batch->blit.dst ? 1 : 0) +
@@ -639,6 +640,9 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 
          panvk_pool_get_bo_handles(&cmdbuf->varying_pool, &bos[bo_idx]);
          bo_idx += panvk_pool_num_bos(&cmdbuf->varying_pool);
+
+         panvk_pool_get_bo_handles(&cmdbuf->emu_pool, &bos[bo_idx]);
+         bo_idx += panvk_pool_num_bos(&cmdbuf->emu_pool);
 
          panvk_pool_get_bo_handles(&cmdbuf->tls_pool, &bos[bo_idx]);
          bo_idx += panvk_pool_num_bos(&cmdbuf->tls_pool);

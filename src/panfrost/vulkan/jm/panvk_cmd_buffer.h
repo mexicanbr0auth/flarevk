@@ -150,6 +150,10 @@ struct panvk_cmd_buffer {
 
    struct panvk_pool desc_pool;
    struct panvk_pool varying_pool;
+   /* Geometry/tessellation emulation scratch: worst-case sized per draw
+    * (a level-64 patch reserves ~864 KiB), so it suballocates from 4 MiB
+    * slabs instead of creating a BO per buffer per draw. */
+   struct panvk_pool emu_pool;
    struct panvk_pool tls_pool;
    struct list_head batches;
    struct list_head push_sets;

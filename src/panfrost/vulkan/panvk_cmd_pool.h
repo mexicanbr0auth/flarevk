@@ -20,6 +20,9 @@ struct panvk_cmd_pool {
    struct panvk_bo_pool varying_big_bo_pool;
    struct panvk_bo_pool tls_bo_pool;
    struct panvk_bo_pool tls_big_bo_pool;
+   /* Geometry/tessellation emulation scratch slabs (4 MiB, see emu_pool). */
+   struct panvk_bo_pool emu_bo_pool;
+   struct panvk_bo_pool emu_big_bo_pool;
    struct list_head push_sets;
 };
 
