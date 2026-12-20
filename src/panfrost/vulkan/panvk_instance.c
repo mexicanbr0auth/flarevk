@@ -302,7 +302,11 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
     * surface queries to us. vk_instance_get_proc_addr() only returns
     * entrypoints for enabled extensions, so without this the loader
     * resolves vkGetPhysicalDeviceSurfaceFormatsKHR to NULL and jumps to
-    * it. Force-enable the extensions panvk_wsi.c answers for. */
+    * it. Same for KHR_get_physical_device_properties2: Samsung's loader
+    * calls driver.GetPhysicalDeviceImageFormatProperties2KHR from inside
+    * its surface-formats query without a NULL check. Force-enable the
+    * extensions panvk_wsi.c and the loader answer/call for. */
+   instance->vk.enabled_extensions.KHR_get_physical_device_properties2 = true;
    instance->vk.enabled_extensions.KHR_surface = true;
    instance->vk.enabled_extensions.KHR_android_surface = true;
    instance->vk.enabled_extensions.KHR_get_surface_capabilities2 = true;
