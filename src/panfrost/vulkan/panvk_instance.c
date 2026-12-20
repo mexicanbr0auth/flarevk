@@ -115,6 +115,12 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
    .EXT_direct_mode_display = true,
    .EXT_display_surface_counter = true,
 #endif
+#ifdef PANVK_ANDROID_WSI
+   .KHR_get_surface_capabilities2 = true,
+   .KHR_surface = true,
+   .KHR_android_surface = true,
+   .EXT_swapchain_colorspace = true,
+#endif
 #ifdef VK_USE_PLATFORM_WAYLAND_KHR
    .KHR_wayland_surface = true,
 #endif

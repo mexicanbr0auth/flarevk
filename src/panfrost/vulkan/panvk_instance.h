@@ -46,6 +46,14 @@ extern uint64_t panvk_debug;
 #define PANVK_USE_WSI_PLATFORM
 #endif
 
+/* Android's loader owns the VkSurfaceKHR/VkSwapchainKHR and implements
+ * presentation itself, but it forwards the surface queries to the driver.
+ * wsi_common has no Android interface, so panvk_wsi.c answers those queries
+ * directly; without this the dispatch table entry is a null jump. */
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+#define PANVK_ANDROID_WSI
+#endif
+
 struct panvk_instance {
    struct vk_instance vk;
 

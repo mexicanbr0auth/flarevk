@@ -244,6 +244,13 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_ycbcr_image_arrays = PAN_ARCH >= 10,
       .EXT_zero_initialize_device_memory = true,
       .EXT_inline_uniform_block = true,
+#ifdef PANVK_ANDROID_WSI
+      /* Presentation is implemented by Android's loader on top of
+       * ANDROID_native_buffer; the surface queries are answered in
+       * panvk_wsi.c. */
+      .KHR_swapchain = has_gralloc,
+      .KHR_swapchain_mutable_format = has_gralloc,
+#endif
       .ANDROID_external_format_resolve = has_gralloc && PAN_ARCH >= 10,
       .ANDROID_external_memory_android_hardware_buffer = has_gralloc,
       .ANDROID_native_buffer = has_gralloc,

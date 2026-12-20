@@ -687,7 +687,12 @@ panvk_GetPhysicalDeviceQueueFamilyProperties2(
                 : 0),
          /* On v10+ we can support up to 127 queues but this causes timeout on
             some CTS tests */
-         .queueCount = arch >= 10 ? 2 : 1,
+         /* HWUI requires 2 queues in the graphics family and aborts
+          * otherwise; JM queues are independent contexts, so expose 2
+          * on kbase (Android) too, not only CSF. */
+         .queueCount = (arch >= 10 ||
+                        pan_kmod_dev_is_kbase(physical_device->kmod.dev))
+                          ? 2 : 1,
          /* JM: kbase only (WRITE_VALUE SYSTEM_TIMESTAMP with BASE_JD_REQ_PERMON). */
          .timestampValidBits =
             (arch >= 10 || pan_kmod_dev_is_kbase(physical_device->kmod.dev)) &&
