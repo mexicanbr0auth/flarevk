@@ -382,8 +382,22 @@ PFN_vkVoidFunction
 panvk_GetInstanceProcAddr(VkInstance _instance, const char *pName)
 {
    VK_FROM_HANDLE(panvk_instance, instance, _instance);
-   return vk_instance_get_proc_addr(instance ? &instance->vk : NULL,
-                                    &panvk_instance_entrypoints, pName);
+   PFN_vkVoidFunction func =
+      vk_instance_get_proc_addr(instance ? &instance->vk : NULL,
+                                &panvk_instance_entrypoints, pName);
+#ifdef PANVK_ANDROID_WSI
+   /* Android's loader strips extensions (surface, properties2, ...) from
+    * the instance it creates on the driver, then resolves its whole
+    * driver dispatch table through here and calls entries such as
+    * GetPhysicalDeviceImageFormatProperties2KHR without a NULL check
+    * (Samsung loader, inside its surface-formats query). Force-enabling
+    * the extensions in CreateInstance was not enough -- the checked
+    * lookup still returned NULL. The stock Mali driver returns these
+    * entrypoints unconditionally; do the same on Android. */
+   if (!func && instance)
+      func = vk_instance_get_proc_addr_unchecked(&instance->vk, pName);
+#endif
+   return func;
 }
 
 /* The loader wants us to expose a second GetInstanceProcAddr function

@@ -925,6 +925,21 @@ panvk_CreateDevice(VkPhysicalDevice physicalDevice,
    return result;
 }
 
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+panvk_GetDeviceProcAddr(VkDevice _device, const char *pName)
+{
+   VK_FROM_HANDLE(panvk_device, device, _device);
+   PFN_vkVoidFunction func = vk_device_get_proc_addr(&device->vk, pName);
+#ifdef PANVK_ANDROID_WSI
+   /* Same loader stripping as panvk_GetInstanceProcAddr: resolve
+    * KHR_swapchain and friends unconditionally on Android, like the
+    * stock driver, instead of jumping through a NULL dispatch entry. */
+   if (!func && pName)
+      func = vk_device_dispatch_table_get(&device->vk.dispatch_table, pName);
+#endif
+   return func;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 {
