@@ -2423,12 +2423,14 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *dr
          if (patch_indirect_job(cmdbuf, draw, indirect_cmd, job) != VK_SUCCESS)
             return;
       } else {
-         /* Not chained to the previous draw's job: the hardware keeps the draws of a chain in
-          * order on its own (the rendered frames hash the same either way, and as
-          * the vendor driver's), and waiting for each job to finish before the next one starts
-          * made 2000 small draws take 5.9 ms on Mali-G77 instead of 2.1. */
+         /* Chain to the previous tiler job (pan_jc_add_job sets the global
+          * dependency from jc->tiler_dep): the tiler is not thread-safe, and
+          * zeroing tiler_dep let large draws tile out of order in the same
+          * tiler context, corrupting large passes (vktest
+          * fb_local_barrier_large_draws / large_pass_triangles; Payback 3
+          * world black/smeared while sky/HUD survive). The old unchained
+          * path was faster for many small draws, but correctness first. */
          struct pan_jc *jc = &cmdbuf->cur_batch->vtc_jc;
-         jc->tiler_dep = 0;
          pan_jc_add_job(jc, MALI_JOB_TYPE_MALLOC_VERTEX, false, false, 0, 0, &job, false);
       }
    }

@@ -18,6 +18,10 @@ struct panvk_device_memory {
    struct {
       uint64_t dev;
       void *host;
+      /* Nested vkMapMemory refcount: some apps (Unity) map an already
+       * mapped allocation again; return the same mapping instead of
+       * failing, and only munmap when the count reaches zero. */
+      unsigned map_count;
    } addr;
 
    struct {
