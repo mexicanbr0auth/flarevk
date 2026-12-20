@@ -566,14 +566,19 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
  * attachment is UNORM/SRGB with at most 8 bits per channel: f16 keeps 11
  * mantissa bits, so the stored value moves by at most one LSB (the same
  * trade AMD makes with its FP16 export for 8-bit targets). It halves the
- * BLEND staging registers, worth ~13% of blended fill on the G725 (v10+ only,
- * where it was measured). Needs the formats at compile time, so shader
- * objects and FS-only libraries keep f32.
+ * BLEND staging registers, worth ~13% of blended fill on the G725. The
+ * register format travels in the BLEND instruction on Valhall, and mediump
+ * colour outputs already reach the blend unit as f16 on v9, so allow v9
+ * too (measured on Mali-G57). PANVK_NO_FS_COLOR_F16=1 keeps f32. Needs the
+ * formats at compile time, so shader objects and FS-only libraries keep f32.
  */
+DEBUG_GET_ONCE_BOOL_OPTION(panvk_no_fs_color_f16, "PANVK_NO_FS_COLOR_F16", false)
+
 static bool
 panvk_fs_color_f16(const struct vk_graphics_pipeline_state *state)
 {
-   if (PAN_ARCH < 10 || !state || !state->rp ||
+   if (PAN_ARCH < 9 || debug_get_option_panvk_no_fs_color_f16() ||
+       !state || !state->rp ||
        !vk_render_pass_state_has_attachment_info(state->rp))
       return false;
 
