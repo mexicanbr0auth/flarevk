@@ -24,6 +24,12 @@ struct panvk_bo_pool {
    struct list_head free_bos;
    /* Bytes in free_bos. */
    uint64_t retained;
+   /* Retention bound, PANVK_BO_POOL_MAX_RETAINED unless raised (the
+    * emulation scratch pool keeps more: its slabs are alloc-on-fault, so
+    * retained bytes are mostly untouched virtual space, and reusing a
+    * slab whose pages already materialized avoids faulting them again
+    * every frame). */
+   uint64_t max_retained;
 };
 
 static inline void
@@ -31,6 +37,7 @@ panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
 {
    list_inithead(&bo_pool->free_bos);
    bo_pool->retained = 0;
+   bo_pool->max_retained = PANVK_BO_POOL_MAX_RETAINED;
 }
 
 void panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool);
