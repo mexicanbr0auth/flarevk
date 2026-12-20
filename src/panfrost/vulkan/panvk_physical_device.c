@@ -911,6 +911,17 @@ panvk_CreateDevice(VkPhysicalDevice physicalDevice,
    panvk_arch_dispatch_ret(arch, create_device, result, physical_device,
                            pCreateInfo, pAllocator, pDevice);
 
+#ifdef PANVK_ANDROID_WSI
+   /* Same loader stripping as the instance surface extensions (see
+    * panvk_CreateInstance): vkGetDeviceProcAddr must resolve the
+    * KHR_swapchain entrypoints the loader forwards to. */
+   if (result == VK_SUCCESS) {
+      VK_FROM_HANDLE(panvk_device, device, *pDevice);
+      device->vk.enabled_extensions.KHR_swapchain = true;
+      device->vk.enabled_extensions.KHR_swapchain_mutable_format = true;
+   }
+#endif
+
    return result;
 }
 

@@ -296,6 +296,19 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       return panvk_error(NULL, result);
    }
 
+#ifdef PANVK_ANDROID_WSI
+   /* Android's loader owns VkSurfaceKHR and strips the surface extensions
+    * from the instance it creates on the driver, but still forwards the
+    * surface queries to us. vk_instance_get_proc_addr() only returns
+    * entrypoints for enabled extensions, so without this the loader
+    * resolves vkGetPhysicalDeviceSurfaceFormatsKHR to NULL and jumps to
+    * it. Force-enable the extensions panvk_wsi.c answers for. */
+   instance->vk.enabled_extensions.KHR_surface = true;
+   instance->vk.enabled_extensions.KHR_android_surface = true;
+   instance->vk.enabled_extensions.KHR_get_surface_capabilities2 = true;
+   instance->vk.enabled_extensions.EXT_swapchain_colorspace = true;
+#endif
+
    panvk_init_dri_options(instance);
 
    instance->kmod.allocator = (struct pan_kmod_allocator){
