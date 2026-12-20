@@ -118,6 +118,12 @@ void panvk_pool_reset(struct panvk_pool *pool);
 
 void panvk_pool_cleanup(struct panvk_pool *pool);
 
+/* Restart suballocation at the start of the pool's slab, so the next allocations reuse the
+ * same addresses as the previous round. Only when the pool owns exactly one slab-sized BO
+ * and no big BOs: anything else keeps suballocating where it left off and returns false.
+ * The caller owns the synchronisation argument that nothing still reads the old contents. */
+bool panvk_pool_rewind(struct panvk_pool *pool);
+
 static inline unsigned
 panvk_pool_num_bos(struct panvk_pool *pool)
 {

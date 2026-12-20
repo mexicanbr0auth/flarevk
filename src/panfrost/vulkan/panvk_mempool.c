@@ -279,6 +279,19 @@ panvk_pool_cleanup(struct panvk_pool *pool)
    panvk_pool_reset(pool);
 }
 
+bool
+panvk_pool_rewind(struct panvk_pool *pool)
+{
+   if (!pool->props.owns_bos || !pool->transient_bo || pool->bo_count != 1 ||
+       !list_is_empty(&pool->big_bos) ||
+       pool->transient_bo !=
+          list_first_entry(&pool->bos, struct panvk_priv_bo, node))
+      return false;
+
+   pool->transient_offset = 0;
+   return true;
+}
+
 void
 panvk_pool_get_bo_handles(struct panvk_pool *pool, uint32_t *handles)
 {

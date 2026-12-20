@@ -44,9 +44,11 @@
 #include "libpan_dgc.h"
 #include "libpan_shaders.h"
 
+#include "kmod/kbase_kmod.h"
 #include "poly/geometry.h"
 #include "poly/tessellator.h"
 #include "util/log.h"
+#include "util/u_debug.h"
 #include "vk_format.h"
 #include "vk_meta.h"
 
@@ -1265,12 +1267,29 @@ enum gs_emulation {
 };
 
 /* After a kernel that rewrote a job descriptor: the job manager caches descriptors, so it is
- * cleaned and invalidated along with L2 before the patched job is read (as on Bifrost,
- * jm/panvk_vX_cmd_draw.c). The tiler is cleaned, never invalidated: it holds the polygon lists
- * of the batch's earlier draws. Returns the flush job's index, 0 on failure. */
+ * cleaned and invalidated along with L2 before the patched job is read. The tiler is cleaned,
+ * never invalidated: it holds the polygon lists of the batch's earlier draws. Returns the
+ * flush job's index, 0 on failure.
+ *
+ * NOT EMITTED BY DEFAULT ON KBASE, as on Bifrost (jm/panvk_vX_cmd_draw.c): the failures this
+ * worked around came from memory allocated without BASE_MEM_COHERENT_LOCAL, on which the GPU's
+ * own units do not see one another's writes (kbase_kmod.c). With that bit set on every RW BO,
+ * a job dependency plus suppress_prefetch on the patched job orders the descriptor read, and
+ * the Bifrost path passes its draw tests on Mali-G72/G76 with no flush job at all. The v9
+ * path kept emitting one per patched job (one per tessellated draw, three per indirect one):
+ * a full L2 clean+invalidate, tiler clean and job-manager invalidate, barrier-serialised
+ * between the patch kernel and the job it patched. PANVK_FLUSH_JOBS=1 puts them back, for
+ * A/B and as a kill switch; non-kbase backends keep the flush until measured there. */
 static unsigned
 emit_cache_flush_job(struct panvk_cmd_buffer *cmdbuf, unsigned dep_job_id)
 {
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = debug_get_bool_option("PANVK_FLUSH_JOBS", false);
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   if (!enabled && pan_kmod_dev_is_kbase(dev->kmod.dev))
+      return dep_job_id;
+
    struct panvk_batch *batch = cmdbuf->cur_batch;
    struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, CACHE_FLUSH_JOB);
    if (!job.gpu)
@@ -1348,6 +1367,37 @@ emit_gs_indirect_setup(struct panvk_cmd_buffer *cmdbuf, uint64_t setup)
    return cmdbuf->cur_batch->vtc_jc.job_index;
 }
 
+/* Reuse the emulation scratch of the previous emulated draw in this batch instead of
+ * suballocating fresh worst-case buffers per draw. The scratch is only read inside the
+ * vertex/tiler chain: the rasterization MALLOC_VERTEX job's position/varying shaders read
+ * the output records and the hardware writes the varyings to tiler memory, so the fragment
+ * job never touches it, and the transform-feedback scan/copy jobs are in the same chain.
+ * Every emulated draw's first scratch writer is a barrier job (tess_draw's vertex job
+ * already is; gs_draw's becomes one when this returns true), so it cannot start until the
+ * previous draw's rasterization and capture jobs have finished reading. Without this, each
+ * draw's ~864 KiB of level-64 scratch lands at a fresh offset of an alloc-on-fault slab:
+ * a 2000-draw batch spans ~106 slabs and ~1.7 GiB of virtual space, faulting and committing
+ * pages all the way, for a few KiB actually touched per draw. With it, one slab, faulted
+ * once, stays hot. Only within one batch and while the pool is a single slab
+ * (panvk_pool_rewind); a draw that spills past one slab keeps the old behaviour for the
+ * rest of the command buffer. PANVK_NO_EMU_REWIND=1 disables, for A/B. */
+static bool
+emu_scratch_rewind(struct panvk_cmd_buffer *cmdbuf)
+{
+   static int disabled = -1;
+   if (disabled < 0)
+      disabled = debug_get_bool_option("PANVK_NO_EMU_REWIND", false);
+
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   /* prepare_draw closes the batch near the 16-bit job-index limit; do not reuse across
+    * that boundary, the ordering argument above is per batch. */
+   const bool reuse = !disabled && batch && batch == cmdbuf->state.emu_scratch_batch &&
+                      batch->vtc_jc.job_index < UINT16_MAX - 1024 &&
+                      panvk_pool_rewind(&cmdbuf->emu_pool);
+   cmdbuf->state.emu_scratch_batch = batch;
+   return reuse;
+}
+
 /* An indirect draw (draw->indirect.buffer_dev_addr, one command): its size is only known on the
  * GPU, so the emulation is sized for PANVK_GS_INDIRECT_MAX_PRIMS input primitives, and
  * panlib_gs_indirect_setup cuts the draw to that and sizes the vertex job (as on CSF). */
@@ -1409,6 +1459,7 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
    if (!out_verts || !out_indices)
       return;
 
+   const bool reuse_scratch = emu_scratch_rewind(cmdbuf);
    struct pan_ptr in_pos = panvk_cmd_alloc_dev_mem(cmdbuf, emu, recs * inst * 16, 64);
    struct pan_ptr in_gen =
       vs->gs.rec_stride ? panvk_cmd_alloc_dev_mem(cmdbuf, emu, recs * inst * vs->gs.rec_stride, 64)
@@ -1548,8 +1599,10 @@ gs_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw,
       if (!patch_id)
          return;
    }
-   const unsigned vjob_id = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, false, indirect,
-                                           patch_id, 0, &vjob, false);
+   /* Barrier when reusing scratch: this job is the first writer of the previous emulated
+    * draw's buffers (see emu_scratch_rewind). */
+   const unsigned vjob_id = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE, reuse_scratch,
+                                           indirect, patch_id, 0, &vjob, false);
 
    /* The geometry shader, as compute with the emulation's push block. */
    struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
@@ -1853,6 +1906,8 @@ tess_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *draw)
    const uint32_t params_off = ALIGN_POT(out_off + 16, 16);
    size = params_off + sizeof(struct poly_tess_params);
 
+   /* The vertex job below is a barrier job, as emu_scratch_rewind requires. */
+   emu_scratch_rewind(cmdbuf);
    struct pan_ptr blob = panvk_cmd_alloc_dev_mem(cmdbuf, desc, size, 64);
    struct pan_ptr in_pos = panvk_cmd_alloc_dev_mem(cmdbuf, emu, recs * inst * 16, 64);
    struct pan_ptr in_gen =

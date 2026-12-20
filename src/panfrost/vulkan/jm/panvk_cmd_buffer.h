@@ -181,6 +181,10 @@ struct panvk_cmd_buffer {
       unsigned pending_tiler_count;
 #endif
 #if PAN_ARCH == 9
+      /* The batch the last geometry/tessellation draw allocated emulation scratch in, for
+       * scratch reuse between draws of one batch (jm/panvk_v9_cmd_draw.c,
+       * emu_scratch_rewind). Cleared with the rest of the state on reset. */
+      struct panvk_batch *emu_scratch_batch;
       /* What the last draw built, reused by the next one while the state it came from has not
        * changed (jm/panvk_v9_cmd_draw.c). valid is cleared where that is not tracked. */
       struct panvk_cmd_buffer_v9_cache {
