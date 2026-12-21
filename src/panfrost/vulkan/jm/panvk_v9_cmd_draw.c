@@ -1069,8 +1069,11 @@ patch_indirect_job(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info
    panlib_v9_draw_indirect(&ctx, panlib_1d(1), PANLIB_BARRIER_NONE, ptr.gpu);
    const unsigned patch_job = batch->vtc_jc.job_index;
 
-   pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, false, true, 0,
-                  patch_job, &job, false);
+   /* patch_job in local_dep: pan_jc_add_job overwrites global_dep with
+    * jc->tiler_dep for tiling jobs, which would drop the patch dependency
+    * and let the draw run before the kernel patches index_count/sysvals. */
+   pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_MALLOC_VERTEX, false, true,
+                  patch_job, 0, &job, false);
    return VK_SUCCESS;
 }
 

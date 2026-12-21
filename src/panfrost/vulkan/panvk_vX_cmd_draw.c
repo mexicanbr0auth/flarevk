@@ -969,10 +969,11 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
       cmdbuf->state.gfx.fs.blend_descs_dirty = false;
    }
 
-   if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
-       dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
-       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
-       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE)) {
+   /* Always refresh the viewport sysvals: set_gfx_sysval() only marks them
+    * dirty on an actual change, and gating on VP_VIEWPORTS dirty left stale
+    * scale/offset when the effective viewport changed without that bit
+    * (fast-linked pipeline library reusing the same VS object, DRS). */
+   {
       const struct vk_rasterization_state *rs =
          &cmdbuf->vk.dynamic_graphics_state.rs;
       const struct vk_viewport_state *vp =
